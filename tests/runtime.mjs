@@ -81,6 +81,11 @@ async function make(id = randomUUID(), options = {}) {
   };
 }
 const claim = (b, a, transferId) => b.transfer('claim', { from: a.id, to: b.id, transferId });
+function savedOffer(source) {
+  const db = new DatabaseSync(join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite'), { readOnly: true });
+  try { return db.prepare('SELECT offer FROM offers WHERE source=?').get(source).offer; }
+  finally { db.close(); }
+}
 const watch = (id, waitsOn, uid = 't_abcdefghij') => ({ uid, id, waitsOn });
 const jobPath = wait => join(home, '.pi', 'loops', 'monitor-v1', wait.slice(8));
 const createLoop = (p, prompt = 'inspect') => p.tool('LoopCreate', { trigger: 'ready', prompt });
@@ -160,6 +165,84 @@ test('each actual recurring fire names the waiting todo, but changed events neve
   }
 });
 
+test('a queued one-shot claimed before import names its source todo without a second wake', async t => {
+  const a = await make(undefined, { busy: true }), b = await make();
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  const token = waitToken(await createLoop(a), 'loop');
+  const row = watch(4, token);
+  a.waits.push({ ...row, subject: 'private subject' }, watch(6, `loop:${randomUUID()}`, 't_unrelateda'));
+  a.events.emit('ready');
+  assert.equal(store(a.id).list().length, 0); // Only the outbox still knows this loop.
+  assert.equal(a.transfer('prepare', { to: b.id }).ok, true);
+  const saved = JSON.parse(savedOffer(a.id));
+  assert.equal(claim(b, a).ok, true);
+  await b.settle();
+  assert.equal(b.messages.length, 1);
+  b.waits.push({ ...row, id: 18 }); b.changed(); b.changed(); await b.settle(); await b.settle();
+  assert.deepEqual(b.messages.map(m => [m.details.trigger.source ?? m.details.trigger, m.details.todoWaits]), [['ready', [row]]]);
+  assert.match(b.messages[0].content, /source #4.*t_abcdefghij/);
+  assert.deepEqual(saved.bundle.notifications.sourceWaits, [{ ...row, from: a.id }]);
+  assert.equal(a.messages.length, 0);
+});
+
+test('a claimed recurring loop annotates every fire before and after import, never the import itself', async t => {
+  const a = await make(), b = await make();
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  const token = waitToken(await a.tool('LoopCreate', { trigger: 'review', prompt: 'inspect', recurring: true }), 'loop');
+  const row = watch(4, token), local = { ...row, id: 18 };
+  a.waits.push(row, watch(5, token, 't_abcdefghik'), watch(6, token, 't_abcdefghil'));
+  b.waits.push({ uid: 't_abcdefghik', id: 19, until: '2099-01-01T00:00:00Z' });
+  b.changed([...b.waits, { uid: 't_abcdefghil', status: 'completed' }]);
+  assert.equal(a.transfer('prepare', { to: b.id }).ok, true);
+  assert.equal(claim(b, a).ok, true);
+  for (const count of [1, 2]) {
+    b.events.emit('review'); await b.settle(); await b.settle();
+    assert.equal(b.messages.length, count);
+  }
+  b.waits.push(local); b.changed(b.waits); b.changed(); await b.settle(); await b.settle();
+  assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[row], [row]]);
+  b.events.emit('review'); await b.settle(); b.changed(); await b.settle();
+  assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[row], [row], [local]]);
+  assert.match(b.messages[2].content, /Waiting todos: #18.*t_abcdefghij/);
+});
+
+test('a delayed journal receipt for one fire cannot acknowledge the next recurring fire', async t => {
+  const entries = [], a = await make(), b = await make(undefined, { entries, uncommitted: true });
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  const token = waitToken(await a.tool('LoopCreate', { trigger: 'review', prompt: 'inspect', recurring: true }), 'loop');
+  const row = watch(4, token), local = { ...row, id: 18 };
+  a.waits.push(row);
+  assert.equal(a.transfer('prepare', { to: b.id }).ok, true);
+  assert.equal(claim(b, a).ok, true);
+  b.waits.push(local); b.changed();
+  b.events.emit('review'); await tick();
+  assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[local]]);
+  b.events.emit('review');
+  entries.push({ type: 'custom_message', ...b.messages[0] });
+  await b.settle();
+  assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[local], [local]]);
+  entries.push({ type: 'custom_message', ...b.messages[1] });
+  await b.settle(); b.changed(); await b.settle();
+  assert.equal(b.messages.length, 2);
+});
+
+test('a queued wait-only notice cannot borrow source references from a live loop', async t => {
+  const a = await make(), b = await make();
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  const token = waitToken(await a.tool('LoopCreate', { trigger: 'review', prompt: 'inspect', recurring: true }), 'loop');
+  a.events.emit('review'); await tick();
+  assert.equal(a.messages.length, 1);
+  const row = watch(4, token), local = watch(18, token, 't_abcdefghik');
+  a.waits.push(row); a.changed(); // Pending catch-up, not a new fire.
+  assert.equal(a.transfer('prepare', { to: b.id }).ok, true);
+  b.waits.push(local);
+  assert.equal(claim(b, a).ok, true);
+  await b.settle(); await b.settle();
+  assert.deepEqual(b.messages.map(m => [m.details.trigger, m.details.todoWaits]), [['todo:waits', [local]]]);
+  b.events.emit('review'); await b.settle();
+  assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[local], [local, row]]);
+});
+
 test('abort restores pending delivery and releases the original owner exactly once', async t => {
   const a = await make(undefined, { busy: true }), b = await make();
   t.after(async () => { await a.shutdown(); await b.shutdown(); });
@@ -232,11 +315,7 @@ for (const mode of ['handover', 'rotate']) test(`${mode} claim before import del
   const offer = a.transfer('prepare', mode === 'rotate' ? { mode } : { mode, to });
   assert.equal(offer.ok, true);
   assert.doesNotMatch(JSON.stringify(offer), /t_abcdefghij|private subject/);
-  const db = new DatabaseSync(join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite'), { readOnly: true });
-  try {
-    const saved = db.prepare('SELECT offer FROM offers WHERE source=?').get(a.id).offer;
-    assert.doesNotMatch(saved, /private subject|t_unrelated|invalid uid/);
-  } finally { db.close(); }
+  assert.doesNotMatch(savedOffer(a.id), /private subject|t_unrelated|invalid uid/);
   const start = mode === 'rotate' ? { reason: 'new', previousSessionFile: file(a.id) } : undefined;
   if (start) await a.shutdown({ reason: 'new', targetSessionFile: file(to) });
   const b = await make(to, { start, entries, uncommitted: mode === 'rotate' });
@@ -254,7 +333,9 @@ for (const mode of ['handover', 'rotate']) test(`${mode} claim before import del
   assert.deepEqual(delivered[0].details.todoWaits, [row]);
   assert.match(delivered[0].content, /one receipt[\s\S]*source #4.*t_abcdefghij/);
   assert.equal(a.messages.length, 0);
-  owner.waits.push(watch(19, token, 't_newbinding')); owner.changed(); await owner.settle();
+  const before = owner.messages.length;
+  owner.waits.push(watch(19, token, 't_newbinding')); owner.changed(); owner.changed(); await owner.settle(); await owner.settle();
+  assert.equal(owner.messages.length, before + 1);
   assert.deepEqual(owner.messages.at(-1).details.todoWaits, [owner.waits[1]]);
 });
 
