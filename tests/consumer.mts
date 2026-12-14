@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import extension from "pi-todo-monitor";
+import { fileURLToPath } from "node:url";
 import { LoopStore, resolveLoopStorePath, type LoopEntry } from "pi-todo-monitor/api";
 export type {
   DynamicLoopState, LoopExpiredPayload, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource,
@@ -9,7 +9,8 @@ export type {
 } from "pi-todo-monitor/api";
 import manifest from "pi-todo-monitor/package.json" with { type: "json" };
 
-assert.equal(typeof extension, "function");
+assert.equal(fileURLToPath(import.meta.resolve("pi-todo-monitor/api")),
+  join(process.cwd(), "node_modules", "pi-todo-monitor", "dist", "api.js"));
 assert.equal(manifest.name, "pi-todo-monitor");
 assert.equal(resolveLoopStorePath(), undefined);
 const directory = join(process.cwd(), ".pi", "loops");
