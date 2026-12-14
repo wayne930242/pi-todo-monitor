@@ -1,6 +1,6 @@
 import { type AgentToolResult, keyHint, type Theme, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import type { ToolDisplayDetails } from "../tools/tool-result.js";
+import type { ToolDisplayDetails } from "../tools/tool-result.ts";
 
 type ToolCallArgs = object;
 const MAX_EXPANDED_VISUAL_LINES = 12;

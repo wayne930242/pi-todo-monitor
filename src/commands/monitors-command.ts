@@ -1,9 +1,9 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { MonitorManager } from "../monitor-manager.js";
-import type { LoopStore } from "../store.js";
-import type { LoopEntry } from "../types.js";
-import { MonitorsDashboard } from "../ui/monitors-dashboard.js";
-import { runMonitorsOverlay } from "../ui/overlay.js";
+import type { MonitorManager } from "../monitor-manager.ts";
+import type { LoopStore } from "../store.ts";
+import type { LoopEntry } from "../types.ts";
+import { MonitorsDashboard } from "../ui/monitors-dashboard.ts";
+import { runMonitorsOverlay } from "../ui/overlay.ts";
 
 interface TriggerSystemLike {
   add(entry: LoopEntry): void;

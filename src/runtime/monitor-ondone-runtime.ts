@@ -1,7 +1,7 @@
-import { createCoordinator, type ReducerEffect, type ReducerEvent, type ReducerHandler } from "../coordinator.js";
-import { type MonitorCompletionEvent, reduceMonitorCompletionEvent } from "../monitor-completion-coordinator.js";
-import type { MonitorManager } from "../monitor-manager.js";
-import type { LoopEntry, MonitorEntry } from "../types.js";
+import { createCoordinator, type ReducerEffect, type ReducerEvent, type ReducerHandler } from "../coordinator.ts";
+import { type MonitorCompletionEvent, reduceMonitorCompletionEvent } from "../monitor-completion-coordinator.ts";
+import type { MonitorManager } from "../monitor-manager.ts";
+import type { LoopEntry, MonitorEntry } from "../types.ts";
 
 export interface MonitorOnDoneRuntimeOptions {
   monitorManager: MonitorManager;

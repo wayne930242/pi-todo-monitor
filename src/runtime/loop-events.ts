@@ -1,4 +1,4 @@
-import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource } from "../types.js";
+import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource } from "../types.ts";
 export interface LoopExpiredPayload {
   loopId: string;
   prompt: string;

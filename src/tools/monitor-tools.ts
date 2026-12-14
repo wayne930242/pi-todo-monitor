@@ -1,9 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { herdrMonitorCommand } from "../runtime/herdr-monitor-command.js";
-import type { LoopEntry, MonitorEntry, MonitorProgress, Trigger } from "../types.js";
-import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.js";
-import { displayRows, textResult } from "./tool-result.js";
+import { herdrMonitorCommand } from "../runtime/herdr-monitor-command.ts";
+import type { LoopEntry, MonitorEntry, MonitorProgress, Trigger } from "../types.ts";
+import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.ts";
+import { displayRows, textResult } from "./tool-result.ts";
 
 interface MonitorManagerLike {
   list(): MonitorEntry[];

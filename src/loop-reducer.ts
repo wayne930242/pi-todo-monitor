@@ -1,4 +1,4 @@
-import type { DynamicLoopState, LoopEntry, LoopFireOrigin, LoopPauseKind, Trigger } from "./types.js";
+import type { DynamicLoopState, LoopEntry, LoopFireOrigin, LoopPauseKind, Trigger } from "./types.ts";
 
 export const MAX_LOOP_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 export function atMaxFires(loop: Pick<LoopEntry, "maxFires" | "fireCount">): boolean {

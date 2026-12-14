@@ -1,12 +1,24 @@
-# pi-loop-monitor
+# pi-todo-monitor
 
-A Pi extension that provides persistent agent wake loops and background command monitors. It requires Pi 0.84.3 or newer.
-
-This project was adapted from [trvon/pi-loop](https://github.com/trvon/pi-loop) and reduced to the loop and monitor features. It does not include workflows, task queues, task RPC, subagent orchestration, or controller routing.
+Schedule a Pi agent to wake on a timer or event, or have it check a background command when the command finishes.
+This MIT-licensed fork of [pi-loop-monitor](https://github.com/abhishek944/pi-loop-monitor) 0.2.8 keeps the same tools and session files.
+See [NOTICE](NOTICE) for the upstream revision and license history.
 
 ## Installation
 
-Read-only wakes require the Pi Ask guard. Install `@abhishek944/pi-ask@0.2.0` or newer first. To use this checkout before its npm release, run `npm run build` and `pi install /absolute/path/to/pi-loop-monitor` (personal scope), then run `/reload` in Pi. Once published to npm, install `pi-loop-monitor@0.2.8` instead.
+Use Node.js 22.19.0 or newer and Pi 0.84.3 or newer.
+For read-only wakes, install and load `@abhishek944/pi-ask` 0.2.0 or newer.
+
+If switching from `pi-loop-monitor`, remove its entry first with `pi remove` and the source shown by `pi list`.
+Loading both packages registers the same tools twice.
+
+```bash
+pi install npm:pi-todo-monitor
+```
+
+Run `/reload` in Pi after installation.
+The new package reads the existing files under `~/.pi/loops/` without a migration.
+Running monitors stop on reload.
 
 ## Surface
 
@@ -54,14 +66,31 @@ Read-only loops use the shared guard provided by [`@abhishek944/pi-ask`](https:/
 
 Loop state is always scoped to one Pi session and persisted under `~/.pi/loops/` as `loops-<session-id>.json`. Loops are never shared between sessions.
 
+## Node API
+
+Pi loads `src/index.ts` on each reload.
+Node consumers import the compiled extension from `pi-todo-monitor` or the store and its types from `pi-todo-monitor/api`:
+
+```ts
+import { LoopStore, resolveLoopStorePath } from "pi-todo-monitor/api";
+
+const store = new LoopStore(resolveLoopStorePath("example-session"));
+console.log(store.list());
+```
+
 ## Development
 
 ```bash
-npm run lint
-npm run typecheck
-npm run build
-npm audit --audit-level=moderate
+npm ci
+npm run check
+npm test
+npm pack --dry-run
+npm run audit:all
 git diff --check
 ```
+
+`npm run check` runs Biome and the TypeScript checker.
+`npm test` packs the extension and tests the archive as a Pi extension and a Node package.
+`npm pack` builds `dist/` automatically.
 
 See the [usage guide](docs/USAGE_GUIDE.md) and [reference](docs/REFERENCE.md).

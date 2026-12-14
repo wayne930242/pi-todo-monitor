@@ -1,4 +1,4 @@
-import type { CommandReportedOutcome, MonitorEntry, MonitorProgress } from "./types.js";
+import type { CommandReportedOutcome, MonitorEntry, MonitorProgress } from "./types.ts";
 
 type ReducerSource = "tool" | "command" | "scheduler" | "eventbus" | "monitor" | "session" | "coordinator" | "system";
 

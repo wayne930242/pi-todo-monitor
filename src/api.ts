@@ -1,7 +1,7 @@
-/** Supported public surface for the private pi-loop-monitor extension. */
-export type { LoopExpiredPayload } from "./runtime/loop-events.js";
-export { resolveLoopStorePath } from "./runtime/scope.js";
-export { LoopStore } from "./store.js";
+/** Supported public surface for pi-todo-monitor. */
+export type { LoopExpiredPayload } from "./runtime/loop-events.ts";
+export { resolveLoopStorePath } from "./runtime/scope.ts";
+export { LoopStore } from "./store.ts";
 export type {
   DynamicLoopState,
   LoopEntry,
@@ -16,4 +16,4 @@ export type {
   MonitorOutcome,
   MonitorProgress,
   Trigger,
-} from "./types.js";
+} from "./types.ts";

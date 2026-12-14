@@ -1,8 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { atMaxFires } from "./loop-reducer.js";
-import type { CronScheduler } from "./scheduler.js";
-import type { LoopStore } from "./store.js";
-import type { LoopEntry, LoopFireOrigin } from "./types.js";
+import { atMaxFires } from "./loop-reducer.ts";
+import type { CronScheduler } from "./scheduler.ts";
+import type { LoopStore } from "./store.ts";
+import type { LoopEntry, LoopFireOrigin } from "./types.ts";
 
 export class TriggerSystem {
   private eventSubscriptions = new Map<string, Map<string, () => void>>();

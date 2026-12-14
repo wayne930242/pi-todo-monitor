@@ -8,10 +8,10 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import { formatTrigger } from "../loop-format.js";
-import type { MonitorOutputPage } from "../monitor-output-log.js";
-import type { LoopEntry, MonitorEntry } from "../types.js";
-import { MonitorOutputView } from "./monitor-output-view.js";
+import { formatTrigger } from "../loop-format.ts";
+import type { MonitorOutputPage } from "../monitor-output-log.ts";
+import type { LoopEntry, MonitorEntry } from "../types.ts";
+import { MonitorOutputView } from "./monitor-output-view.ts";
 
 export interface MonitorsDashboardActions {
   listLoops(): LoopEntry[];

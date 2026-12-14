@@ -3,9 +3,9 @@ import type {
   ExtensionCommandContext,
   ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { formatTrigger } from "../loop-format.js";
-import { isValidCronExpression, parseInterval } from "../loop-parse.js";
-import type { DynamicLoopState, LoopEntry, Trigger } from "../types.js";
+import { formatTrigger } from "../loop-format.ts";
+import { isValidCronExpression, parseInterval } from "../loop-parse.ts";
+import type { DynamicLoopState, LoopEntry, Trigger } from "../types.ts";
 
 interface LoopStoreLike {
   list(): LoopEntry[];

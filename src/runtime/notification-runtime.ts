@@ -1,10 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createCoordinator, type ReducerEffect, type ReducerEvent, type ReducerHandler } from "../coordinator.js";
-import { formatTrigger } from "../loop-format.js";
-import { type NotificationDeliveryGroup, type NotificationReducerEvent, type NotificationReducerState, type ReducerNotification, reduceNotificationState } from "../notification-reducer.js";
-import type { CommandReportedOutcome, DynamicLoopState, LoopEntry, MonitorEntry, MonitorOutcome, Trigger } from "../types.js";
-import type { LoopExpiredPayload } from "./loop-events.js";
-import { acquireReadOnlyWakeGuard, getReadOnlyWakeGuardStatus, releaseReadOnlyWakeGuard } from "./read-only-guard-runtime.js";
+import { createCoordinator, type ReducerEffect, type ReducerEvent, type ReducerHandler } from "../coordinator.ts";
+import { formatTrigger } from "../loop-format.ts";
+import { type NotificationDeliveryGroup, type NotificationReducerEvent, type NotificationReducerState, type ReducerNotification, reduceNotificationState } from "../notification-reducer.ts";
+import type { CommandReportedOutcome, DynamicLoopState, LoopEntry, MonitorEntry, MonitorOutcome, Trigger } from "../types.ts";
+import type { LoopExpiredPayload } from "./loop-events.ts";
+import { acquireReadOnlyWakeGuard, getReadOnlyWakeGuardStatus, releaseReadOnlyWakeGuard } from "./read-only-guard-runtime.ts";
 
 const PI_ASK_GUARD_RUN_START_EVENT = "pi-ask:guard:run-start";
 

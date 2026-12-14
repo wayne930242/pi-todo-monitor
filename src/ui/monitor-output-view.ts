@@ -1,8 +1,8 @@
 import { stripVTControlCharacters } from "node:util";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { MonitorOutputPage } from "../monitor-output-log.js";
-import type { MonitorEntry } from "../types.js";
+import type { MonitorOutputPage } from "../monitor-output-log.ts";
+import type { MonitorEntry } from "../types.ts";
 
 /** One isolated monitor screen; the dashboard owns its refresh and back navigation. */
 export class MonitorOutputView {

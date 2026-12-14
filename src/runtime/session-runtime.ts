@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { LoopStore } from "../store.js";
-import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.js";
-import type { NotificationRuntime } from "./notification-runtime.js";
+import { LoopStore } from "../store.ts";
+import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.ts";
+import type { NotificationRuntime } from "./notification-runtime.ts";
 
 const HEARTBEAT_MS = 30_000;
 export interface SessionRuntimeOptions {

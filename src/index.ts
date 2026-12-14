@@ -1,24 +1,24 @@
-/** Private pi-loop-monitor extension for persistent loop wakes and background process monitoring. */
+/** Pi extension for persistent loop wakes and background process monitoring. */
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { registerLoopCommand } from "./commands/loop-command.js";
-import { registerMonitorsCommand } from "./commands/monitors-command.js";
-import { atMaxFires } from "./loop-reducer.js";
-import { MonitorManager } from "./monitor-manager.js";
-import { buildLoopExpiredPayload } from "./runtime/loop-events.js";
-import { createMonitorOnDoneRuntime } from "./runtime/monitor-ondone-runtime.js";
-import { createNotificationRuntime, type LoopFireEvent } from "./runtime/notification-runtime.js";
-import { isReadOnlyWakeGuardAvailable } from "./runtime/read-only-guard-runtime.js";
-import { resolveLoopStorePath } from "./runtime/scope.js";
-import { registerSessionRuntimeHooks } from "./runtime/session-runtime.js";
-import { isStaleExtensionContextError } from "./runtime/stale-context.js";
-import { CronScheduler } from "./scheduler.js";
-import { LoopStore } from "./store.js";
-import { registerLoopTools } from "./tools/loop-tools.js";
-import { registerMonitorTools } from "./tools/monitor-tools.js";
-import { TriggerSystem } from "./trigger-system.js";
-import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource, LoopFireOrigin, MonitorEntry } from "./types.js";
-import { LoopWidget } from "./ui/widget.js";
+import { registerLoopCommand } from "./commands/loop-command.ts";
+import { registerMonitorsCommand } from "./commands/monitors-command.ts";
+import { atMaxFires } from "./loop-reducer.ts";
+import { MonitorManager } from "./monitor-manager.ts";
+import { buildLoopExpiredPayload } from "./runtime/loop-events.ts";
+import { createMonitorOnDoneRuntime } from "./runtime/monitor-ondone-runtime.ts";
+import { createNotificationRuntime, type LoopFireEvent } from "./runtime/notification-runtime.ts";
+import { isReadOnlyWakeGuardAvailable } from "./runtime/read-only-guard-runtime.ts";
+import { resolveLoopStorePath } from "./runtime/scope.ts";
+import { registerSessionRuntimeHooks } from "./runtime/session-runtime.ts";
+import { isStaleExtensionContextError } from "./runtime/stale-context.ts";
+import { CronScheduler } from "./scheduler.ts";
+import { LoopStore } from "./store.ts";
+import { registerLoopTools } from "./tools/loop-tools.ts";
+import { registerMonitorTools } from "./tools/monitor-tools.ts";
+import { TriggerSystem } from "./trigger-system.ts";
+import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource, LoopFireOrigin, MonitorEntry } from "./types.ts";
+import { LoopWidget } from "./ui/widget.ts";
 
 const DEBUG = !!process.env.PI_LOOP_DEBUG;
 const READ_ONLY_RETIREMENT_PENDING_REASON = "Post-delivery retirement is pending";

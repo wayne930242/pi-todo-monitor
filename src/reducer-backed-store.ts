@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import type { AnyReducerEffect } from "./coordinator.js";
+import type { AnyReducerEffect } from "./coordinator.ts";
 
 const LOCK_RETRY_MS = 50;
 const LOCK_MAX_RETRIES = 100;

@@ -1,0 +1,11 @@
+pi-todo-monitor is a fork of abhishek944/pi-loop-monitor 0.2.8.
+Source: https://github.com/abhishek944/pi-loop-monitor/tree/516ebdf56654b944003f4d8fd3c8e6860f3e1f54
+
+pi-loop-monitor adapted the loop and monitor features of trvon/pi-loop.
+Source: https://github.com/trvon/pi-loop
+
+Copyright (c) 2025 trevonistrevon
+The original MIT license and copyright notice are reproduced unchanged in LICENSE.
+
+The fork changes the npm package name, loads TypeScript sources in Pi, and
+retains compiled JavaScript and type declarations for Node consumers.

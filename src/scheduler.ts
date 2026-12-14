@@ -1,6 +1,6 @@
-import { computeJitter, cronToNextFire } from "./loop-parse.js";
-import type { LoopStore } from "./store.js";
-import type { LoopEntry, LoopExpiryDisposition, LoopFireOrigin } from "./types.js";
+import { computeJitter, cronToNextFire } from "./loop-parse.ts";
+import type { LoopStore } from "./store.ts";
+import type { LoopEntry, LoopExpiryDisposition, LoopFireOrigin } from "./types.ts";
 
 function computeNextFire(entry: LoopEntry): Date {
   if (entry.trigger.type === "cron" || entry.trigger.type === "hybrid") {

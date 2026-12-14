@@ -1,5 +1,5 @@
-import type { ReducerEffect, ReducerEvent } from "./coordinator.js";
-import type { MonitorEntry } from "./types.js";
+import type { ReducerEffect, ReducerEvent } from "./coordinator.ts";
+import type { MonitorEntry } from "./types.ts";
 
 export type MonitorCompletionEvent = ReducerEvent<
   "MONITOR_ONDONE_TRIGGERED",

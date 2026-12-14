@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { LoopFireEvent } from "./notification-runtime.js";
+import type { LoopFireEvent } from "./notification-runtime.ts";
 
 const PI_ASK_GUARD_ACQUIRE_EVENT = "pi-ask:guard:acquire";
 const PI_ASK_GUARD_RELEASE_EVENT = "pi-ask:guard:release";

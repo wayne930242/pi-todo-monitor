@@ -1,4 +1,4 @@
-import type { Trigger } from "./types.js";
+import type { Trigger } from "./types.ts";
 export type TriggerFormatStyle = "command" | "create" | "list" | "notification";
 export function formatTrigger(trigger: Trigger | string, style: TriggerFormatStyle = "list"): string {
   if (typeof trigger === "string") return trigger;

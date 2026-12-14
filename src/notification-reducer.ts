@@ -1,4 +1,4 @@
-import type { DynamicLoopState, MonitorOutcome } from "./types.js";
+import type { DynamicLoopState, MonitorOutcome } from "./types.ts";
 
 type ReducerSource = "tool" | "command" | "scheduler" | "eventbus" | "monitor" | "session" | "coordinator" | "system";
 

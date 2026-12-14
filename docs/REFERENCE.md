@@ -1,4 +1,11 @@
-# pi-loop-monitor reference
+# pi-todo-monitor reference
+
+## Compatibility
+
+Pi loads `./src/index.ts` from the package manifest.
+The package root and `pi-todo-monitor/api` export compiled JavaScript and TypeScript declarations.
+The API exports `LoopStore`, `resolveLoopStorePath`, and the loop and monitor types.
+The extension keeps the `pi-loop-monitor` message type and guard identifiers, the `PI_LOOP_DEBUG` setting, and the session file format from `pi-loop-monitor` 0.2.8.
 
 ## Ownership
 

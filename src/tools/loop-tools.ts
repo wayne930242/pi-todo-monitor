@@ -1,10 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { formatTrigger } from "../loop-format.js";
-import { parseInterval } from "../loop-parse.js";
-import type { LoopEntry, Trigger } from "../types.js";
-import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.js";
-import { displayRows, textResult } from "./tool-result.js";
+import { formatTrigger } from "../loop-format.ts";
+import { parseInterval } from "../loop-parse.ts";
+import type { LoopEntry, Trigger } from "../types.ts";
+import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.ts";
+import { displayRows, textResult } from "./tool-result.ts";
 
 interface LoopStoreLike {
   list(): LoopEntry[];

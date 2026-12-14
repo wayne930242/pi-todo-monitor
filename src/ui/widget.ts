@@ -1,7 +1,7 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import type { MonitorManager } from "../monitor-manager.js";
-import type { LoopStore } from "../store.js";
-import type { LoopEntry } from "../types.js";
+import type { MonitorManager } from "../monitor-manager.ts";
+import type { LoopStore } from "../store.ts";
+import type { LoopEntry } from "../types.ts";
 
 export class LoopWidget {
   private uiCtx: ExtensionUIContext | undefined;

@@ -2,14 +2,14 @@
 import { type ChildProcess, spawn as nodeSpawn, type SpawnOptions } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MonitorOutputLog, type MonitorOutputPage } from "./monitor-output-log.js";
+import { MonitorOutputLog, type MonitorOutputPage } from "./monitor-output-log.ts";
 import {
   type MonitorReducerEvent,
   type MonitorReducerState,
   reduceMonitorState,
-} from "./monitor-reducer.js";
-import { isStaleExtensionContextError } from "./runtime/stale-context.js";
-import type { CommandReportedOutcome, MonitorEntry, MonitorProcess, MonitorProgress } from "./types.js";
+} from "./monitor-reducer.ts";
+import { isStaleExtensionContextError } from "./runtime/stale-context.ts";
+import type { CommandReportedOutcome, MonitorEntry, MonitorProcess, MonitorProgress } from "./types.ts";
 
 export type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
 
