@@ -8,21 +8,29 @@ export class TriggerSystem {
   private eventSubscriptions = new Map<string, Map<string, () => void>>();
   private hybridTimers = new Map<string, NodeJS.Timeout>();
   private lastFireTime = new Map<string, number>();
+  private pending = new Map<string, number>();
 
   constructor(
     private pi: ExtensionAPI,
     private scheduler: CronScheduler,
     private store: LoopStore,
-    private onFire: (entry: LoopEntry, origin: LoopFireOrigin) => void,
-    private isDedicatedEventLoop: (loopId: string) => boolean = () => false,
+    private onFire: (entry: LoopEntry, origin: LoopFireOrigin, event?: unknown) => void,
+    private active: () => boolean = () => true,
   ) {}
 
-  start(): void {
-    this.scheduler.start();
+  snapshot() { return Object.fromEntries(this.pending); }
+
+  start(clocks?: Record<string, number>, debounce?: Record<string, number>): void {
+    this.scheduler.start(clocks);
     for (const entry of this.store.list()) {
       if (entry.status !== "active") continue;
       if (entry.trigger.type !== "event" && entry.trigger.type !== "hybrid") continue;
-      if (this.isDedicatedEventLoop(entry.id)) continue;
+      if (entry.monitorWaitId) continue;
+      const due = debounce?.[entry.id];
+      if (entry.trigger.type === "hybrid" && due !== undefined) {
+        this.lastFireTime.set(entry.id, due - entry.trigger.debounceMs);
+        this.scheduleHybrid(entry, due);
+      }
       const event = entry.trigger.type === "hybrid" ? entry.trigger.event : entry.trigger;
       this.subscribeEvent(entry, event.source, event.filter);
     }
@@ -36,11 +44,13 @@ export class TriggerSystem {
     this.eventSubscriptions.clear();
     for (const timer of this.hybridTimers.values()) clearTimeout(timer);
     this.hybridTimers.clear();
+    this.pending.clear();
+    this.lastFireTime.clear();
   }
 
   add(entry: LoopEntry): void {
     this.scheduler.add(entry);
-    if ((entry.trigger.type === "event" || entry.trigger.type === "hybrid") && !this.isDedicatedEventLoop(entry.id)) {
+    if ((entry.trigger.type === "event" || entry.trigger.type === "hybrid") && !entry.monitorWaitId) {
       const ev = entry.trigger.type === "hybrid" ? entry.trigger.event : entry.trigger;
       this.subscribeEvent(entry, ev.source, ev.filter);
     }
@@ -56,6 +66,7 @@ export class TriggerSystem {
     const timer = this.hybridTimers.get(id);
     if (timer) { clearTimeout(timer); this.hybridTimers.delete(id); }
     this.lastFireTime.delete(id);
+    this.pending.delete(id);
   }
 
   private subscribeEvent(entry: LoopEntry, source: string, filter?: string): void {
@@ -66,11 +77,12 @@ export class TriggerSystem {
     if (subs.has(entry.id)) return;
 
     const unsub = this.pi.events.on(source, (data: unknown) => {
+      if (!this.active()) return;
       if (entry.trigger.type === "hybrid") {
         this.handleHybridFire(entry, data);
       } else {
         if (this.matchesFilter(data, filter)) {
-          this.fireLoop(entry);
+          this.fireLoop(entry, data);
         }
       }
     });
@@ -94,10 +106,17 @@ export class TriggerSystem {
       return;
     }
 
+    this.scheduleHybrid(entry, now + remaining);
+  }
+
+  private scheduleHybrid(entry: LoopEntry, due: number) {
+    this.pending.set(entry.id, due);
     const timer = setTimeout(() => {
       this.hybridTimers.delete(entry.id);
+      this.pending.delete(entry.id);
       this.fireLoop(entry);
-    }, remaining);
+    }, Math.max(0, due - Date.now()));
+    timer.unref();
 
     this.hybridTimers.set(entry.id, timer);
   }
@@ -107,7 +126,8 @@ export class TriggerSystem {
     this.store.delete(entry.id);
   }
 
-  private fireLoop(entry: LoopEntry): void {
+  private fireLoop(entry: LoopEntry, event?: unknown): void {
+    if (!this.active()) return;
     const current = this.store.get(entry.id);
     if (current?.status !== "active") {
       this.remove(entry.id);
@@ -121,7 +141,7 @@ export class TriggerSystem {
     }
 
     this.lastFireTime.set(current.id, now);
-    this.onFire(current, "event");
+    this.onFire(current, "event", event);
 
     const fresh = this.store.get(entry.id);
     if (!fresh) {

@@ -1,83 +1,191 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { LoopStore } from "../store.ts";
+import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from "@earendil-works/pi-coding-agent";
+import type { JobManager } from "../jobs/manager.ts";
+import type { CronScheduler } from "../scheduler.ts";
+import type { LoopStore } from "../store.ts";
+import type { TriggerSystem } from "../trigger-system.ts";
 import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.ts";
+import { Custody, validSession, type Work } from "./custody.ts";
 import type { NotificationRuntime } from "./notification-runtime.ts";
+import { isReadOnlyWakeGuardAvailable } from "./read-only-guard-runtime.ts";
 
-const HEARTBEAT_MS = 30_000;
-export interface SessionRuntimeOptions {
+interface Options {
   pi: ExtensionAPI;
-  getSessionGeneration: () => number;
-  advanceSessionGeneration: () => number;
-  recreateSessionStore: (sessionId: string) => void;
-  getStore: () => LoopStore;
-  getScheduler: () => { pump(now: number): void };
-  getTriggerSystem: () => { start(): void; stop(): void };
-  setLatestCtx: (ctx: ExtensionContext) => void;
-  setSessionId: (sessionId: string | undefined) => void;
-  widget: { setUICtx(ui: ExtensionContext["ui"]): void; update(): void };
-  notificationRuntime: NotificationRuntime;
-  flushPendingNotifications: (options?: { ignorePendingMessages?: boolean }) => Promise<void>;
-  retryReadOnlyRetirements: () => void;
-  finalizeReadOnlyRetirements: () => void;
-  recoverReadOnlyRetirements: () => void;
-  shutdownMonitors: () => Promise<void>;
-  isContextCurrent: () => boolean;
-  emitLoopExpired: (entry: LoopEntry, disposition: LoopExpiryDisposition, reason: LoopExpiryReason, generation: number) => void;
+  monitors: JobManager;
+  notices: NotificationRuntime;
+  open(id: string): { store: LoopStore; scheduler: CronScheduler; triggers: TriggerSystem };
+  setContext(ctx: ExtensionContext | undefined): void;
+  paint(): void;
+  current(): boolean;
+  retire(): void;
+  recover(): void;
+  expire(entry: LoopEntry, disposition: LoopExpiryDisposition, reason: LoopExpiryReason): void;
 }
 
-export function registerSessionRuntimeHooks(options: SessionRuntimeOptions): void {
-  const { pi, getSessionGeneration, advanceSessionGeneration, recreateSessionStore, getStore, getScheduler, getTriggerSystem, setLatestCtx, setSessionId, widget, notificationRuntime, flushPendingNotifications, retryReadOnlyRetirements, finalizeReadOnlyRetirements, recoverReadOnlyRetirements, shutdownMonitors, isContextCurrent, emitLoopExpired } = options;
-  let storeUpgraded = false;
-  let persistedShown = false;
-  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
-  const current = (generation: number) => generation === getSessionGeneration();
-  function ensureHeartbeat() {
-    if (heartbeatTimer) return;
-    heartbeatTimer = setInterval(() => {
-      const generation = getSessionGeneration();
-      if (!current(generation)) return;
-      try {
-        getScheduler().pump(Date.now());
-        widget.update();
-      } catch {
-        // A heartbeat is best-effort; turn boundaries will pump again.
-      }
-    }, HEARTBEAT_MS);
-    heartbeatTimer.unref?.();
+/** The lifecycle hook is the only authority for the session identity. No bus
+ * message supplies a file path, executable code, or a runtime generation. */
+export function registerSessionRuntimeHooks(options: Options) {
+  const { pi, monitors, notices, current } = options;
+  let custody: Custody | undefined;
+  let local: ReturnType<Options["open"]> | undefined;
+  let sessionId: string | undefined;
+  let identity: (() => string) | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  let ready = false;
+  const active = () => !closed && (!sessionId || (ready && custody?.active() === true));
+  function work(): Work {
+    return { jobs: monitors.refs(), counter: monitors.counter, notifications: notices.snapshot(),
+      clocks: local!.scheduler.snapshot(), debounce: local!.triggers.snapshot() };
   }
-  function stopHeartbeat() { if (heartbeatTimer) clearInterval(heartbeatTimer); heartbeatTimer = undefined; }
-  function upgrade(ctx: ExtensionContext) { if (!storeUpgraded) recreateSessionStore(ctx.sessionManager.getSessionId()); storeUpgraded = true; }
-  async function showPersisted(generation = getSessionGeneration()) {
-    if (!current(generation) || persistedShown || !isContextCurrent()) return;
-    persistedShown = true;
-    const startedAt = Date.now();
-    const store = getStore();
-    for (const record of store.expireEntries(startedAt)) { if (!current(generation)) return; emitLoopExpired(record.entry, record.disposition, record.reason, generation); }
-    for (const record of store.expireEventLoopEntries(startedAt)) { if (!current(generation)) return; emitLoopExpired(record.entry, record.disposition, record.reason, generation); }
-    if (store.list().length > 0) getTriggerSystem().start();
-    ensureHeartbeat();
+  function checkpoint() {
+    if (ready && !closed && custody?.active()) custody.save(work());
   }
-  async function prepare(ctx: ExtensionContext) { const generation = getSessionGeneration(); setLatestCtx(ctx); setSessionId(ctx.sessionManager.getSessionId()); widget.setUICtx(ctx.ui); upgrade(ctx); recoverReadOnlyRetirements(); ensureHeartbeat(); await showPersisted(generation); if (current(generation)) widget.update(); }
-  pi.on("session_start", async (_event, ctx) => prepare(ctx));
-  pi.on("turn_start", async (_event, ctx) => { await prepare(ctx); getScheduler().pump(Date.now()); });
-  pi.on("before_agent_start", async (_event, ctx) => prepare(ctx));
-  pi.on("agent_start", async (_event, ctx) => { notificationRuntime.syncRuntimeState({ agentRunning: true, hasPendingMessages: ctx.hasPendingMessages() }); setLatestCtx(ctx); widget.setUICtx(ctx.ui); });
-  pi.on("agent_end", async (_event, ctx) => { setLatestCtx(ctx); widget.setUICtx(ctx.ui); });
+  function flush() {
+    if (!current()) return;
+    monitors.refresh();
+    notices.late();
+    local?.scheduler.pump(Date.now());
+    void notices.flushPendingNotifications();
+    options.paint();
+  }
+  function resume(saved?: Work) {
+    const { store, triggers } = local!;
+    const at = Date.now();
+    store.snapshot();
+    monitors.restore(saved?.jobs ?? [], saved?.counter ?? 1);
+    notices.restore(saved?.notifications);
+    ready = true;
+    if (!saved || saved.clean) options.recover();
+    for (const record of store.expireEntries(at)) options.expire(record.entry, record.disposition, record.reason);
+    // Only an actual transfer or unexpected process death resumes subscriptions.
+    if (!saved || saved.clean) for (const record of store.expireEventLoopEntries(at)) options.expire(record.entry, record.disposition, record.reason);
+    // A crash can leave a retired one-shot in the JSON file after its wake
+    // reached the outbox but before the controller was removed.
+    for (const notice of saved?.notifications.pending ?? []) {
+      if (notice.waitOnly || notice.readOnly || (notice.recurring && !notice.fireLimitReached)) continue;
+      const entry = store.get(notice.loopId);
+      if (entry?.waitId && notice.waitIds?.includes(entry.waitId)) store.delete(entry.id);
+    }
+    triggers.start(saved?.clean ? undefined : saved?.clocks, saved?.debounce);
+    if (saved) {
+      checkpoint();
+      // Restore state synchronously; defer delivery until all startup listeners
+      // (and the handoff sender on the same stack) can establish the owner.
+      const owner = custody;
+      setImmediate(() => { if (owner === custody && current()) flush(); });
+    }
+    options.paint();
+  }
+  function start(event: SessionStartEvent, ctx: ExtensionContext) {
+    const id = ctx.sessionManager.getSessionId();
+    if (sessionId === id && !closed) return;
+    sessionId = id;
+    identity = () => ctx.sessionManager.getSessionId();
+    closed = false;
+    ready = false;
+    if (!validSession(id)) throw new Error("Invalid Pi session identity");
+    options.setContext(ctx);
+    local = options.open(id);
+    const { store, triggers } = local;
+    const hasWork = () => {
+      const { history, pending } = notices.snapshot();
+      return !!(store.list().length || monitors.refs().length || pending.length || history.length);
+    };
+    custody = new Custody({ id, file: ctx.sessionManager.getSessionFile(), start: event }, {
+      active: hasWork,
+      snapshot: () => ({ store: store.snapshot(), ...work() }),
+      unresolved() {
+        const issues = monitors.unresolved();
+        if (!notices.reconcile()) issues.push("A wake is awaiting its Pi session entry; retry after settlement");
+        for (const loop of store.list()) {
+          const trigger = loop.trigger;
+          const dedicated = trigger.type === "event" && trigger.filter && ["monitor:signal", "monitor:done", "monitor:timeout"].includes(trigger.source);
+          if ((loop.monitorWaitId || dedicated) && !monitors.refs().some(job => job.waitId === loop.monitorWaitId)) {
+            issues.push(`Loop #${loop.id} lacks a verifiable monitor runner; inspect the original session`);
+          }
+        }
+        return issues;
+      },
+      canAccept(bundle) {
+        if (hasWork()) return "Destination already owns monitor work; use an empty successor";
+        if ((bundle.store.loops.some(item => item.readOnly) || bundle.notifications.pending.some(item => item.readOnly)) && !isReadOnlyWakeGuardAvailable(pi)) {
+          return "Load the read-only guard in the destination before claiming";
+        }
+        return undefined;
+      },
+      freeze() {
+        ready = false;
+        triggers.stop();
+        monitors.detach();
+        notices.restore();
+        if (store.list().length) store.install({ nextId: store.snapshot().nextId, loops: [] });
+        options.paint();
+      },
+      install(bundle) {
+        triggers.stop();
+        store.install(bundle.store);
+      },
+    });
+    custody.start(resume);
+    heartbeat = setInterval(() => { if (current()) flush(); }, 30_000);
+    heartbeat.unref();
+  }
+  pi.events.on("todo-monitor:transfer", raw => {
+    if (!closed && sessionId && identity?.() === sessionId) custody?.answer(raw, resume);
+  });
+  pi.events.on("todo:changed", (data: unknown) => {
+    const change = data as { v?: number; sessionId?: string };
+    if (change?.v === 1 && change.sessionId === sessionId && current()) notices.late();
+  });
+  pi.on("session_start", start);
+  pi.on("turn_start", (_event, ctx) => {
+    if (!current()) return;
+    options.setContext(ctx);
+    local?.scheduler.pump(Date.now());
+  });
+  pi.on("before_agent_start", (_event, ctx) => { if (current()) options.setContext(ctx); });
+  pi.on("agent_start", (_event, ctx) => {
+    if (closed) return;
+    notices.syncRuntimeState({ agentRunning: true, hasPendingMessages: ctx.hasPendingMessages() });
+    options.setContext(ctx);
+  });
+  pi.on("agent_end", (_event, ctx) => { if (!closed) options.setContext(ctx); });
   pi.on("agent_settled", async (_event, ctx) => {
-    const generation = getSessionGeneration();
-    setLatestCtx(ctx);
-    widget.setUICtx(ctx.ui);
-    notificationRuntime.syncRuntimeState({ agentRunning: false, hasPendingMessages: ctx.hasPendingMessages() });
-    await flushPendingNotifications({ ignorePendingMessages: true });
-    if (current(generation)) await flushPendingNotifications({ ignorePendingMessages: true });
-    if (current(generation)) retryReadOnlyRetirements();
-    if (current(generation)) getScheduler().pump(Date.now());
+    if (closed) return;
+    options.setContext(ctx);
+    notices.syncRuntimeState({ agentRunning: false, hasPendingMessages: ctx.hasPendingMessages() });
+    if (!current()) return;
+    monitors.refresh();
+    notices.reconcile();
+    notices.late();
+    await notices.flushPendingNotifications({ ignorePendingMessages: true });
+    if (!current()) return;
+    await notices.flushPendingNotifications({ ignorePendingMessages: true });
+    if (!current()) return;
+    options.retire();
+    local?.scheduler.pump(Date.now());
   });
-  pi.on("session_shutdown", async () => { advanceSessionGeneration(); getTriggerSystem().stop(); stopHeartbeat(); notificationRuntime.clear("session_shutdown"); finalizeReadOnlyRetirements(); setSessionId(undefined); storeUpgraded = false; persistedShown = false; await shutdownMonitors(); });
-  pi.on("session_switch" as never, async (_event: unknown, ctx: ExtensionContext) => {
-    const generation = advanceSessionGeneration(); getTriggerSystem().stop(); stopHeartbeat(); notificationRuntime.clear("session_switch"); finalizeReadOnlyRetirements(); setSessionId(undefined); storeUpgraded = false; persistedShown = false; await shutdownMonitors();
-    if (!current(generation)) return;
-    setLatestCtx(ctx); widget.setUICtx(ctx.ui); setSessionId(ctx.sessionManager.getSessionId()); upgrade(ctx); recoverReadOnlyRetirements();
-    await showPersisted(generation); if (current(generation)) widget.update();
+  pi.on("session_shutdown", async event => {
+    if (closed) return;
+    const stop = active();
+    closed = true;
+    clearInterval(heartbeat);
+    local?.triggers.stop();
+    try {
+      custody?.bind(event);
+      if (stop) {
+        notices.reconcile();
+        notices.clear("session_shutdown");
+        options.retire();
+        await monitors.shutdown();
+        const history = notices.snapshot().history;
+        custody?.save(history.length ? { clean: true, counter: monitors.counter, jobs: [], clocks: {}, debounce: {},
+          notifications: { history, pending: [], signals: [] } } : undefined);
+      } else monitors.detach();
+    } finally {
+      custody?.close();
+      options.setContext(undefined);
+    }
   });
+  return { active, checkpoint };
 }

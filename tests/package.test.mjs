@@ -19,6 +19,17 @@ test("all relative extension imports and re-exports use TypeScript", () => {
   }
 });
 
+test("the custody transition table owns all phase writes and renders the published chart", async () => {
+  const { TRANSITIONS } = await import("../src/runtime/custody.ts");
+  const chart = ['stateDiagram-v2', ...TRANSITIONS.map(([from, op, to]) => `    ${from} --> ${to}: ${op}`)].join('\n');
+  assert.equal(read('docs/REFERENCE.md').split('```mermaid\n')[1].split('\n```')[0], chart);
+  const source = read('src/runtime/custody.ts');
+  const outsideWriter = text => /\.phase\s*=(?!=)|\bphase:\s*['"](?:claimed|offered|aborted)['"]\s*[,}]/.test(text);
+  assert.equal(outsideWriter(source + 'offer.phase = "claimed";'), true);
+  assert.equal(outsideWriter(source), false);
+  assert.equal(source.match(/phase: row\[2\]/g)?.length, 1);
+});
+
 test("npm archive exposes a reloadable Pi extension and compiled Node exports", (t) => {
   const sandbox = mkdtempSync(join(import.meta.dirname, "consumer-"));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
@@ -46,10 +57,13 @@ test("npm archive exposes a reloadable Pi extension and compiled Node exports", 
 
   // Stop Node and TypeScript from resolving the checkout's package self-reference.
   writeFileSync(join(sandbox, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  for (const file of ["consumer.mts", "extension.mjs"]) copyFileSync(join("tests", file), join(sandbox, file));
+  for (const file of ["consumer.mts", "extension.mjs", "runtime.mjs"]) copyFileSync(join("tests", file), join(sandbox, file));
   const options = { cwd: sandbox, stdio: "inherit", env: { ...process.env, HOME: sandbox, USERPROFILE: sandbox } };
   execFileSync("tsc", ["--ignoreConfig", "--noEmit", "--strict", "--module", "nodenext", "--resolveJsonModule", "--types", "node", "consumer.mts"], options);
   execFileSync(process.execPath, ["consumer.mts"], options);
 
   execFileSync(process.execPath, ["extension.mjs"], options);
+  // A nested node --test otherwise detects the parent runner and skips its own suite.
+  delete options.env.NODE_TEST_CONTEXT;
+  execFileSync(process.execPath, ["--test", "runtime.mjs"], options);
 });

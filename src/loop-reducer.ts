@@ -8,7 +8,7 @@ export function atMaxFires(loop: Pick<LoopEntry, "maxFires" | "fireCount">): boo
 type ReducerSource = "tool" | "command" | "scheduler" | "eventbus" | "monitor" | "session" | "coordinator" | "system";
 export interface LoopReducerState { nextId: number; loopsById: Record<string, LoopEntry> }
 export type LoopReducerEvent =
-  | { type: "LOOP_CREATED"; at: number; source: ReducerSource; entityType?: "loop"; entityId?: string; payload: { prompt: string; trigger: Trigger; recurring: boolean; readOnly?: boolean; maxFires?: number; dynamic?: Partial<DynamicLoopState> } }
+  | { type: "LOOP_CREATED"; at: number; source: ReducerSource; entityType?: "loop"; entityId?: string; payload: { prompt: string; trigger: Trigger; waitId?: string; monitorWaitId?: string; recurring: boolean; readOnly?: boolean; maxFires?: number; dynamic?: Partial<DynamicLoopState> } }
   | { type: "LOOP_PAUSED"; at: number; source: ReducerSource; entityType?: "loop"; entityId?: string; payload: { id: string; kind: LoopPauseKind; reason?: string } }
   | { type: "LOOP_RESUMED" | "LOOP_FIRED" | "LOOP_DELETED" | "LOOP_MAX_FIRES_REACHED"; at: number; source: ReducerSource; entityType?: "loop"; entityId?: string; payload: { id: string; origin?: LoopFireOrigin } }
   | { type: "LOOP_EXPIRED"; at: number; source: ReducerSource; entityType?: "loop"; entityId?: string; payload: { id: string; reason: "expires_at" | "resume_event_stale" | "already_completed_monitor" } }
@@ -25,7 +25,8 @@ export function reduceLoopState(state: LoopReducerState, event: LoopReducerEvent
     const next = cloneState(state);
     const id = String(next.nextId++);
     const loop: LoopEntry = {
-      id, prompt: event.payload.prompt, trigger: event.payload.trigger, status: "active",
+      id, waitId: event.payload.waitId, monitorWaitId: event.payload.monitorWaitId,
+      prompt: event.payload.prompt, trigger: event.payload.trigger, status: "active",
       recurring: event.payload.recurring, createdAt: event.at, updatedAt: event.at,
       expiresAt: event.at + MAX_LOOP_EXPIRY_MS, readOnly: event.payload.readOnly,
       maxFires: event.payload.maxFires, fireCount: 0,

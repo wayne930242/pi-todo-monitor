@@ -1,4 +1,4 @@
-import { closeSync, mkdtempSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,13 +21,13 @@ export class MonitorOutputLog {
   private size = 0;
   private error: string | undefined;
 
-  constructor() {
-    this.directory = mkdtempSync(join(tmpdir(), "pi-monitor-"));
+  constructor(directory?: string) {
+    this.directory = directory ?? mkdtempSync(join(tmpdir(), "pi-monitor-"));
     this.path = join(this.directory, "output.log");
     try {
       this.fd = openSync(this.path, "wx+", 0o600);
     } catch (error) {
-      rmSync(this.directory, { recursive: true, force: true });
+      if (!directory) rmSync(this.directory, { recursive: true, force: true });
       throw error;
     }
   }
@@ -47,11 +47,23 @@ export class MonitorOutputLog {
     }
   }
 
+  get captureError(): string | undefined { return this.error; }
+
+  static readFile(path: string, offset?: number, error?: string): MonitorOutputPage {
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try { return MonitorOutputLog.page(fd, path, fstatSync(fd).size, offset, error); }
+    finally { closeSync(fd); }
+  }
+
   /** Omit offset to read the tail. Explicit offsets are stable while output grows. */
   read(offset?: number): MonitorOutputPage {
-    let start = Math.max(0, Math.min(this.size, Math.floor(offset ?? Math.max(0, this.size - PAGE_BYTES))));
-    const buffer = Buffer.alloc(Math.min(PAGE_BYTES + 4, this.size - start));
-    const length = readSync(this.fd, buffer, 0, buffer.length, start);
+    return MonitorOutputLog.page(this.fd, this.path, this.size, offset, this.error);
+  }
+
+  private static page(fd: number, path: string, size: number, offset?: number, error?: string): MonitorOutputPage {
+    let start = Math.max(0, Math.min(size, Math.floor(offset ?? Math.max(0, size - PAGE_BYTES))));
+    const buffer = Buffer.alloc(Math.min(PAGE_BYTES + 4, size - start));
+    const length = readSync(fd, buffer, 0, buffer.length, start);
     let first = 0;
     // A page may start inside a UTF-8 character; that character belongs to the previous page.
     while (start > 0 && first < Math.min(3, length) && (buffer[first]! & 0xc0) === 0x80) first++;
@@ -69,9 +81,9 @@ export class MonitorOutputLog {
       text: buffer.subarray(first, end).toString("utf8"),
       start,
       end: start + end - first,
-      total: this.size,
-      path: this.path,
-      error: this.error,
+      total: size,
+      path,
+      error,
     };
   }
 

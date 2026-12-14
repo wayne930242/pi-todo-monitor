@@ -23,7 +23,9 @@ export class CronScheduler {
     private canExpire: () => boolean = () => true,
   ) {}
 
-  start(): void {
+  snapshot() { return Object.fromEntries(this.fireTimes); }
+
+  start(clocks?: Record<string, number>): void {
     for (const storedEntry of this.store.list()) {
       let entry = storedEntry;
       if (entry.status !== "active") continue;
@@ -31,7 +33,7 @@ export class CronScheduler {
         this.expiryTimes.set(entry.id, entry.expiresAt);
         continue;
       }
-      if (entry.trigger.type === "dynamic" && entry.dynamic?.awaitingUpdate && !this.fireTimes.has(entry.id)) {
+      if (!clocks && entry.trigger.type === "dynamic" && entry.dynamic?.awaitingUpdate && !this.fireTimes.has(entry.id)) {
         entry = this.store.updateDynamic(entry.id, {
           dynamic: {
             awaitingUpdate: false,
@@ -40,7 +42,9 @@ export class CronScheduler {
           },
         }) ?? entry;
       }
-      this.armTimer(entry);
+      const original = clocks?.[entry.id];
+      if (original !== undefined && original < entry.expiresAt) this.fireTimes.set(entry.id, original);
+      else this.armTimer(entry);
     }
   }
 
@@ -117,6 +121,7 @@ export class CronScheduler {
   }
 
   pump(now: number, filter?: (entry: LoopEntry) => boolean): void {
+    if (!this.canExpire()) return;
     for (const [id, expiryTime] of this.expiryTimes) {
       if (now < expiryTime) continue;
       const entry = this.store.get(id);

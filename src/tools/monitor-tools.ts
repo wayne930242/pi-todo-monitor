@@ -9,6 +9,8 @@ interface MonitorManagerLike {
   list(): MonitorEntry[];
   get(id: string): MonitorEntry | undefined;
   create(command: string, description?: string, timeout?: number): MonitorEntry;
+  launch(id: string): void;
+  rollback(id: string): void;
   stop(id: string): Promise<boolean>;
   updateProgress(id: string, progress: Omit<MonitorProgress, "source" | "updatedAt">): MonitorEntry | undefined;
 }
@@ -17,6 +19,7 @@ interface LoopStoreLike {
   get(id: string): LoopEntry | undefined;
   create(trigger: Trigger, prompt: string, opts: {
     recurring: boolean;
+    monitorWaitId?: string;
     readOnly?: boolean;
     maxFires?: number;
   }): LoopEntry;
@@ -28,8 +31,6 @@ export interface MonitorToolsOptions {
   getStore: () => LoopStoreLike;
   getMonitorManager: () => MonitorManagerLike;
   updateWidget: () => void;
-  handleMonitorDoneLoop: (doneLoop: LoopEntry, monitorId: string) => void;
-  handleMonitorSignalLoop: (signalLoop: LoopEntry, monitorId: string) => void;
   onMonitorStopping?: (monitorId: string) => void;
   onMonitorDismiss?: (monitorId: string) => boolean;
 }
@@ -62,8 +63,6 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
     getStore,
     getMonitorManager,
     updateWidget,
-    handleMonitorDoneLoop,
-    handleMonitorSignalLoop,
     onMonitorStopping,
     onMonitorDismiss,
   } = options;
@@ -101,31 +100,29 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
     let onDoneMsg = "";
     try {
       if (params.onSignal) {
-        signalLoop = store.create({ type: "event", source: "monitor:signal", filter: JSON.stringify({ monitorId: entry.id }) }, params.onSignal, { recurring: true });
-        handleMonitorSignalLoop(signalLoop, entry.id);
+        signalLoop = store.create({ type: "event", source: "monitor:signal", filter: JSON.stringify({ monitorId: entry.id }) }, params.onSignal, { recurring: true, monitorWaitId: entry.waitId });
       }
       if (donePrompt) {
         const doneTrigger: Trigger = { type: "event", source: "monitor:done", filter: JSON.stringify({ monitorId: entry.id }) };
-        companionLoop = store.create(doneTrigger, donePrompt, { recurring: false });
-        handleMonitorDoneLoop(companionLoop, entry.id);
+        companionLoop = store.create(doneTrigger, donePrompt, { recurring: false, monitorWaitId: entry.waitId });
         onDoneMsg = `\nCompletion wake loop #${companionLoop.id}: fires when the monitor completes — no polling needed`;
       } else if (entry.timeout > 0) {
         const timeoutTrigger: Trigger = { type: "event", source: "monitor:timeout", filter: JSON.stringify({ monitorId: entry.id }) };
         companionLoop = store.create(
           timeoutTrigger,
           `Monitor #${entry.id} became stale after ${entry.timeout}ms without output or progress. Inspect MonitorList, report the failure, and decide whether to retry or recover the command.`,
-          { recurring: false },
+          { recurring: false, monitorWaitId: entry.waitId },
         );
-        handleMonitorDoneLoop(companionLoop, entry.id);
         onDoneMsg = `\nTimeout alert loop #${companionLoop.id}: wakes the agent only if the monitor times out`;
       }
+      manager.launch(entry.id);
     } catch (error) {
       if (companionLoop) store.delete(companionLoop.id);
       if (signalLoop) store.delete(signalLoop.id);
-      await manager.stop(entry.id);
+      manager.rollback(entry.id);
       updateWidget();
       const detail = error instanceof Error ? error.message : "completion wake setup failed";
-      return textResult(`Monitor #${entry.id} was stopped because its completion wake could not be created: ${detail}`, {
+      return textResult(`Monitor #${entry.id} was not launched: ${detail}`, {
         kind: "monitor", action: "create", tone: "error", summary: `Monitor #${entry.id} setup rolled back`, expanded: [detail],
       });
     }
@@ -133,12 +130,14 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
 
     return textResult(
       `Monitor #${entry.id} started: ${entry.command.slice(0, 60)}\n` +
+      `Todo waitsOn: ${entry.waitId}\n` +
       `Progress: MonitorList shows the live output tail; monitor:output is rate-limited (monitorId: ${entry.id})\n` +
       `Inactivity timeout: ${entry.timeout > 0 ? `${entry.timeout / 1000}s` : "none"}${onDoneMsg}` +
       (signalLoop ? `\nContinuous signal wake loop #${signalLoop.id}: same monitor remains running until stopped or disconnected` : ""),
       {
         kind: "monitor",
         action: "create",
+        waitId: entry.waitId,
         tone: "success",
         summary: `Monitor #${entry.id} running · ${params.description ?? entry.command.slice(0, 48)}`,
         expanded: [
@@ -177,7 +176,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
         if (m.progress) line += ` · ${formatProgress(m.progress)}`;
         const activity = m.status === "running" ? formatActivity(m) : undefined;
         if (activity) line += ` · ${activity}`;
-        lines.push(line);
+        lines.push(`${line} · waitsOn: ${m.waitId}`);
 
         if (m.outputBuffer.length > 0) {
           const tail = m.outputBuffer.slice(-5);
@@ -192,6 +191,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
         kind: "monitor",
         action: "list",
         tone: "info",
+        waits: monitors.map(({ id, waitId }) => ({ id, waitId })),
         summary: `${monitors.length} monitor${monitors.length === 1 ? "" : "s"} · ${running} running`,
         expanded: displayRows(lines),
       }));

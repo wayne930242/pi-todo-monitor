@@ -320,11 +320,13 @@ export function registerLoopTools(options: LoopToolsOptions): void {
         `Trigger: ${triggerDesc}\n` +
         `Recurring: ${entry.recurring}\n` +
         (trigger.type === "dynamic" ? "Wake: when idle (first wake queued now)\n" : "") +
-        `ID: ${entry.id} (persists until explicitly canceled or a configured stop condition is met)`,
+        `ID: ${entry.id} (persists until explicitly canceled or a configured stop condition is met)\n` +
+        `Todo waitsOn: ${entry.waitId}`,
         {
           kind: "loop",
           action: "create",
           tone: "success",
+          waitId: entry.waitId,
           summary: `Loop #${entry.id} active · ${triggerDesc}`,
           expanded: [
             `Goal: ${entry.prompt}`,
@@ -362,10 +364,11 @@ export function registerLoopTools(options: LoopToolsOptions): void {
         if (nextFire) line += ` next: ${formatRemaining(Math.max(0, nextFire - now))}`;
         if (entry.status === "active") line += ` age: ${formatRemaining(Math.max(0, now - entry.createdAt))}`;
         if (entry.pause) line += ` [pause:${entry.pause.kind}]`;
-        lines.push(line);
+        lines.push(`${line} · waitsOn: ${entry.waitId}`);
       }
       return Promise.resolve(textResult(lines.join("\n"), {
         kind: "loop", action: "list", tone: "info",
+        waits: loops.map(({ id, waitId }) => ({ id, waitId })),
         summary: `${loops.length} loop${loops.length === 1 ? "" : "s"} · ${loops.filter((entry) => entry.status === "active").length} active`,
         expanded: displayRows(lines),
       }));

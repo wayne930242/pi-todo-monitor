@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { atMaxFires, type LoopReducerEffect, type LoopReducerEvent, type LoopReducerState, reduceLoopState } from "./loop-reducer.ts";
@@ -17,6 +18,8 @@ function normalizeLoopEntry(entry: LoopEntry): LoopEntry | undefined {
   }
   return {
     id: entry.id,
+    waitId: entry.waitId,
+    monitorWaitId: entry.monitorWaitId,
     prompt: entry.prompt,
     trigger: entry.trigger,
     status: entry.status,
@@ -50,10 +53,28 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
     }, listIdOrPath);
   }
 
-  create(trigger: Trigger, prompt: string, opts: { recurring: boolean; readOnly?: boolean; maxFires?: number; dynamic?: Partial<DynamicLoopState> }): LoopEntry {
+  /** Upgrade old controller identities under the same lock used for creation. */
+  snapshot(): LoopStoreData {
+    const loops = this.list();
+    if (loops.every(entry => entry.waitId)) return { nextId: this.nextId, loops };
+    return this.withLock(() => {
+      for (const entry of this.entries.values()) entry.waitId ??= `loop:${randomUUID()}`;
+      return { nextId: this.nextId, loops: [...this.entries.values()] };
+    });
+  }
+
+  /** Called only for a frozen source or for the addressed, empty successor. */
+  install(snapshot: LoopStoreData): void {
+    this.withLock(() => {
+      this.entries = new Map(snapshot.loops.map(entry => [entry.id, entry]));
+      this.nextId = snapshot.nextId;
+    });
+  }
+
+  create(trigger: Trigger, prompt: string, opts: { recurring: boolean; readOnly?: boolean; maxFires?: number; dynamic?: Partial<DynamicLoopState>; monitorWaitId?: string }): LoopEntry {
     return this.withLock(() => {
       if (this.entries.size >= MAX_LOOPS) throw new Error(`Maximum of ${MAX_LOOPS} loops reached. Delete some before creating new ones.`);
-      this.applyReducerEvent({ type: "LOOP_CREATED", at: Date.now(), source: "tool", entityType: "loop", payload: { prompt, trigger, ...opts } });
+      this.applyReducerEvent({ type: "LOOP_CREATED", at: Date.now(), source: "tool", entityType: "loop", payload: { prompt, trigger, ...opts, waitId: `loop:${randomUUID()}` } });
       return this.entries.get(String(this.nextId - 1))!;
     });
   }

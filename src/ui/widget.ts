@@ -1,11 +1,11 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import type { MonitorManager } from "../monitor-manager.ts";
+import type { JobManager } from "../jobs/manager.ts";
 import type { LoopStore } from "../store.ts";
 import type { LoopEntry } from "../types.ts";
 
 export class LoopWidget {
   private uiCtx: ExtensionUIContext | undefined;
-  constructor(private store: LoopStore, private monitorManager: MonitorManager) {}
+  constructor(private store: LoopStore, private monitorManager: JobManager) {}
   setUICtx(ctx: ExtensionUIContext) { this.uiCtx = ctx; }
   setStore(store: LoopStore) { this.store = store; }
   update() { if (this.uiCtx) this.uiCtx.setStatus("loops", this.computeStatus()); }

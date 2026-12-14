@@ -1,15 +1,19 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createCoordinator, type ReducerEffect, type ReducerEvent, type ReducerHandler } from "../coordinator.ts";
+import { randomUUID } from "node:crypto";
+import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { formatTrigger } from "../loop-format.ts";
 import { type NotificationDeliveryGroup, type NotificationReducerEvent, type NotificationReducerState, type ReducerNotification, reduceNotificationState } from "../notification-reducer.ts";
 import type { CommandReportedOutcome, DynamicLoopState, LoopEntry, MonitorEntry, MonitorOutcome, Trigger } from "../types.ts";
 import type { LoopExpiredPayload } from "./loop-events.ts";
 import { acquireReadOnlyWakeGuard, getReadOnlyWakeGuardStatus, releaseReadOnlyWakeGuard } from "./read-only-guard-runtime.ts";
 
+import { type Completion, TodoWaits } from "./todo-waits.ts";
+
 const PI_ASK_GUARD_RUN_START_EVENT = "pi-ask:guard:run-start";
 
-export interface LoopFireEvent { loopId: string; prompt: string; trigger: Trigger | string; timestamp: number; readOnly?: boolean; recurring?: boolean; persistent?: boolean; dynamic?: DynamicLoopState; fireLimitReached?: boolean; monitorOutcome?: MonitorOutcome; sessionGeneration?: number }
+export interface LoopFireEvent { waitIds?: string[]; loopId: string; prompt: string; trigger: Trigger | string; timestamp: number; readOnly?: boolean; recurring?: boolean; persistent?: boolean; dynamic?: DynamicLoopState; fireLimitReached?: boolean; monitorOutcome?: MonitorOutcome; sessionGeneration?: number }
 export interface PendingNotification extends LoopFireEvent {
+  noticeId?: string;
+  waitOnly?: boolean;
   key: string;
   message: string;
   deliveryGroup?: NotificationDeliveryGroup;
@@ -21,6 +25,9 @@ export interface PendingNotification extends LoopFireEvent {
 export interface MonitorStartedEvent { monitorId: string; command: string; description?: string; timestamp: number; sessionGeneration?: number }
 export interface NotificationRuntimeOptions {
   pi: ExtensionAPI;
+  active: () => boolean;
+  checkpoint: () => void;
+  session: () => { id: string; entries: () => SessionEntry[] } | undefined;
   getHasPendingMessages: () => boolean;
   getIsIdle: () => boolean;
   getMonitor: (monitorId: string) => MonitorEntry | undefined;
@@ -30,7 +37,17 @@ export interface NotificationRuntimeOptions {
   onReadOnlyTerminalNotificationDiscarded?: (notification: PendingNotification) => void;
   debug?: (...args: unknown[]) => void;
 }
+export interface NotificationSnapshot {
+  pending: PendingNotification[];
+  history: Completion[];
+  signals: Array<[string, SignalState]>;
+}
 export interface NotificationRuntime {
+  snapshot(): NotificationSnapshot;
+  restore(snapshot?: NotificationSnapshot): void;
+  reconcile(): boolean;
+  remember(receipt: Omit<Completion, "notified">): void;
+  late(): void;
   syncRuntimeState(options?: { agentRunning?: boolean; hasPendingMessages?: boolean }): void;
   queueOrDeliverNotification(data: LoopFireEvent): Promise<void>;
   queueOrDeliverLoopExpired(data: LoopExpiredPayload & { sessionGeneration?: number }): Promise<void>;
@@ -53,7 +70,7 @@ function triggerSource(trigger: Trigger | string): string | undefined {
 function deliveryGroupOf(data: LoopFireEvent): NotificationDeliveryGroup | undefined {
   const source = triggerSource(data.trigger);
   if (source === "monitor:signal" && data.monitorOutcome) return "monitor-state";
-  if ((source === "monitor:done" || source === "monitor:timeout") && data.monitorOutcome && data.recurring === false) return "monitor-terminal";
+  if (data.monitorOutcome && data.monitorOutcome.status !== "running") return "monitor-terminal";
   return undefined;
 }
 function isDynamicWake(data: LoopFireEvent): boolean {
@@ -84,7 +101,7 @@ function lifecycleLabel(monitor: MonitorEntry | undefined): string {
   return lines.join(" · ");
 }
 
-export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle, getMonitor, getLoop, onReadOnlyGuardUnavailable, onReadOnlyNotificationDelivered, onReadOnlyTerminalNotificationDiscarded, debug }: NotificationRuntimeOptions): NotificationRuntime {
+export function createNotificationRuntime({ pi, active, checkpoint, session, getHasPendingMessages, getIsIdle, getMonitor, getLoop, onReadOnlyGuardUnavailable, onReadOnlyNotificationDelivered, onReadOnlyTerminalNotificationDiscarded, debug }: NotificationRuntimeOptions): NotificationRuntime {
   let state: NotificationReducerState = { notificationsByKey: {}, agentRunning: false, hasPendingMessages: false };
   let flushPromise: Promise<void> | undefined;
   let sessionGeneration = 0;
@@ -92,12 +109,51 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
   const loopEpochs = new Map<string, number>();
   const cancelledMonitorSignals = new Set<string>();
   const dismissedMonitorTerminals = new Set<string>();
-  const reducer: ReducerHandler = (incoming: ReducerEvent) => { const result = reduceNotificationState(state, incoming as NotificationReducerEvent); state = result.state; return result.effects; };
-  const coordinator = createCoordinator<DeliveryResult>({ reducers: [reducer], effectHandlers: {
-    REQUEST_NOTIFICATION_FLUSH: async () => undefined,
-    DELIVER_NOTIFICATION: async (effect: ReducerEffect) => handleDelivery([(effect.payload as { notification: ReducerNotification }).notification]),
-    DELIVER_NOTIFICATION_DIGEST: async (effect: ReducerEffect) => handleDelivery((effect.payload as { notifications: ReducerNotification[] }).notifications),
-  } });
+  const waits = new TodoWaits();
+  let inFlight: PendingNotification[] = [];
+  const queued = () => Object.values(state.notificationsByKey) as PendingNotification[];
+  function snapshot(): NotificationSnapshot {
+    // Start notices are local UI hints and may contain command text.
+    return { pending: [...inFlight, ...queued()].filter(item => item.deliveryGroup !== "monitor-started"), history: waits.snapshot(), signals: [...signalStates] };
+  }
+  function reconcile(): boolean {
+    if (!inFlight.length) return true;
+    const receipts = session()?.entries() ?? [];
+    for (let i = receipts.length - 1; i >= 0 && inFlight.length; i--) {
+      const entry = receipts[i];
+      if (entry?.type !== "custom_message" || entry.customType !== "pi-loop-monitor") continue;
+      const details = entry.details as { noticeIds?: string[]; todoWaits?: ReturnType<TodoWaits["matches"]> } | undefined;
+      const ids = details?.noticeIds;
+      if (!Array.isArray(ids) || !inFlight.some(n => n.noticeId && ids.includes(n.noticeId))) continue;
+      if (Array.isArray(details?.todoWaits)) waits.acknowledge(details.todoWaits);
+      inFlight = inFlight.filter(n => !n.noticeId || !ids.includes(n.noticeId));
+    }
+    return !inFlight.length;
+  }
+  function restore(saved?: NotificationSnapshot) {
+    state.notificationsByKey = {};
+    signalStates.clear(); loopEpochs.clear(); cancelledMonitorSignals.clear(); dismissedMonitorTerminals.clear();
+    for (const [key, signal] of saved?.signals ?? []) signalStates.set(key, signal);
+    waits.restore(saved?.history ?? []);
+    inFlight = saved?.pending ?? [];
+    reconcile();
+    for (const item of inFlight) requeue({ ...item, sessionGeneration, sourceEpoch: 0 });
+    inFlight = [];
+  }
+  function remember(item: Omit<Completion, "notified">) { waits.remember(item); }
+  function late() {
+    if (!active()) return;
+    const pending = new Set([...queued(), ...inFlight].flatMap(item => item.waitIds ?? []));
+    const history = waits.snapshot().filter(item => !pending.has(item.waitId));
+    const matches = waits.matches(pi, session()?.id, new Set(history.map(item => item.waitId)));
+    for (const item of history) {
+      if (!matches.some(row => row.waitsOn === item.waitId)) continue;
+      const { monitorId, loopId, readOnly, summary, waitId } = item;
+      void enqueue({ key: `wait:${waitId}`, waitOnly: true, waitIds: [waitId], timestamp: Date.now(), loopId, monitorId,
+        deliveryGroup: monitorId ? "monitor-terminal" : undefined, readOnly, trigger: "todo:waits", recurring: false,
+        prompt: summary, message: `[pi-loop-monitor] ${summary}`, sessionGeneration, sourceEpoch: loopEpoch(loopId) });
+    }
+  }
   function apply(event: NotificationReducerEvent) { const result = reduceNotificationState(state, event); state = result.state; return result; }
   function loopEpoch(loopId: string): number { return loopEpochs.get(loopId) ?? 0; }
   function syncRuntimeState(options?: { agentRunning?: boolean; hasPendingMessages?: boolean }) {
@@ -185,7 +241,7 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
       const reported = data.monitorOutcome?.reportedOutcome;
       const stateKey = `${reported?.status ?? "unknown"}\u0000${reported?.message ?? ""}`;
       const previous = signalStates.get(key);
-      if (previous && previous.stateKey === stateKey) return undefined;
+      if (previous && previous.stateKey === stateKey && !data.waitIds?.length) return undefined;
       const revision = (previous?.revision ?? 0) + 1;
       const changedAt = data.timestamp;
       signalStates.set(key, { revision, stateKey, monitorId: monitorId ?? "", loopId: data.loopId, changedAt });
@@ -272,7 +328,16 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
     syncRuntimeState({ agentRunning: true });
     try {
       if (!primary.readOnly) pi.events.emit(PI_ASK_GUARD_RUN_START_EVENT, { source: "pi-loop-monitor", key: notifications.map((notification) => notification.key).join("|") });
-      pi.sendMessage({ customType: "pi-loop-monitor", content: notifications.length > 1 ? formatMonitorDigest(notifications) : primary.message, display: false, details: notifications.length > 1 ? digestDetails(notifications) : deliveryDetails(primary) }, { deliverAs: "steer", triggerTurn: true });
+      const todoWaits = waits.matches(pi, session()?.id, new Set(notifications.flatMap(item => item.waitIds ?? [])));
+      const annotation = todoWaits.length ? `\nWaiting todos: ${todoWaits.map(w => `#${w.id} (${w.uid}) on ${w.waitsOn}`).join(", ")}.` : "";
+      const content = notifications.length === 1 ? primary.message : primary.deliveryGroup === "monitor-state"
+        ? formatMonitorDigest(notifications) : notifications.map(item => item.message).join("\n\n");
+      const details = notifications.length > 1 ? { ...deliveryDetails(primary), ...digestDetails(notifications) } : deliveryDetails(primary);
+      const noticeIds = notifications.map(item => item.noticeId);
+      if (!active()) throw new Error("Stale monitor owner");
+      pi.sendMessage({ customType: "pi-loop-monitor", content: content + annotation, display: false, details: { ...details, noticeIds, todoWaits } }, { deliverAs: "steer", triggerTurn: true });
+      inFlight = notifications.filter(item => item.deliveryGroup !== "monitor-started");
+      reconcile();
     } catch (error) {
       if (guardOwnerId && guardAcquisitionToken) releaseReadOnlyWakeGuard(pi, guardOwnerId, guardAcquisitionToken);
       syncRuntimeState({ agentRunning: false });
@@ -299,7 +364,9 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
     const prepared: PendingNotification[] = [];
     const retryable: ReducerNotification[] = [];
     for (const notification of raw) {
-      const current = prepare(notification as PendingNotification);
+      const item = notification as PendingNotification;
+      if (item.waitOnly && !waits.matches(pi, session()?.id, new Set(item.waitIds)).length) continue;
+      const current = prepare(item);
       if (!current) {
         notifyReadOnlyTerminalDiscard(notification as PendingNotification);
         continue;
@@ -324,10 +391,28 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
   }
   async function flushPendingNotifications(options?: { ignorePendingMessages?: boolean }): Promise<void> {
     if (flushPromise) return flushPromise;
-    flushPromise = (async () => { syncRuntimeState({ hasPendingMessages: getHasPendingMessages() }); while (true) { const results = await coordinator.dispatch({ type: "NOTIFICATION_FLUSH_REQUESTED", at: Date.now(), source: "system", entityType: "notification", payload: { ignorePendingMessages: options?.ignorePendingMessages } }); const result = results.find((item) => item.kind === "delivery"); if (result?.disposition !== "discarded") return; } })().finally(() => { flushPromise = undefined; });
+    // Let all synchronous event listeners and the dedicated completion loop
+    // contribute before taking a single, idle-safe receipt out of the mailbox.
+    flushPromise = Promise.resolve().then(() => {
+      if (!active() || !reconcile()) return;
+      syncRuntimeState({ hasPendingMessages: getHasPendingMessages() });
+      while (active()) {
+        const [effect] = apply({ type: "NOTIFICATION_FLUSH_REQUESTED", at: Date.now(), source: "system", entityType: "notification", payload: { ignorePendingMessages: options?.ignorePendingMessages } }).effects;
+        if (!effect || effect.type === "REQUEST_NOTIFICATION_FLUSH") return;
+        const result = handleDelivery(effect.type === "DELIVER_NOTIFICATION" ? [effect.payload.notification] : effect.payload.notifications);
+        checkpoint();
+        if (result.disposition !== "discarded") return;
+      }
+    }).finally(() => { flushPromise = undefined; });
     return flushPromise;
   }
-  async function enqueue(notification: PendingNotification, source: "system" | "monitor" = "system") { apply({ type: "NOTIFICATION_QUEUED", at: notification.timestamp, source, entityType: "notification", entityId: notification.key, payload: { notification } }); await flushPendingNotifications(); }
+  async function enqueue(notification: PendingNotification, source: "system" | "monitor" = "system") {
+    if (!active()) return;
+    notification.noticeId = randomUUID();
+    apply({ type: "NOTIFICATION_QUEUED", at: notification.timestamp, source, entityType: "notification", entityId: notification.key, payload: { notification } });
+    checkpoint();
+    await flushPendingNotifications();
+  }
   async function queueOrDeliverNotification(data: LoopFireEvent) {
     if (data.sessionGeneration !== undefined && data.sessionGeneration !== sessionGeneration) { debug?.("dropping stale loop wake"); return; }
     const deliveryGroup = deliveryGroupOf(data);
@@ -342,9 +427,11 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
   async function queueOrDeliverMonitorStarted(data: MonitorStartedEvent) { if (data.sessionGeneration !== undefined && data.sessionGeneration !== sessionGeneration) return; await enqueue(monitorStarted(data), "monitor"); }
   function discardMonitorStarted(monitorId: string) { apply({ type: "NOTIFICATION_DROPPED", at: Date.now(), source: "monitor", entityType: "notification", entityId: `monitor:${monitorId}:started`, payload: { key: `monitor:${monitorId}:started`, reason: "superseded" } }); }
   function discardLoop(loopId: string) {
+    waits.forget(item => item.loopId === loopId);
     loopEpochs.set(loopId, loopEpoch(loopId) + 1);
     for (const [key, signal] of signalStates) if (signal.loopId === loopId) signalStates.delete(key);
     dropWhere((notification) => notification.loopId === loopId);
+    checkpoint();
   }
   function discardMonitorSignals(monitorId: string) {
     cancelledMonitorSignals.add(`${sessionGeneration}:${monitorId}`);
@@ -360,7 +447,10 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
     if (!getMonitor(monitorId) && !pendingTerminal) return false;
     discardMonitorSignals(monitorId);
     dismissedMonitorTerminals.add(token);
-    return dropWhere((notification) => notification.monitorId === monitorId && notification.deliveryGroup === "monitor-terminal") > 0;
+    waits.forget(item => item.monitorId === monitorId);
+    const dropped = dropWhere((notification) => notification.monitorId === monitorId && notification.deliveryGroup === "monitor-terminal");
+    checkpoint();
+    return dropped > 0;
   }
   function clear(reason: "session_shutdown" | "session_switch") {
     for (const notification of Object.values(state.notificationsByKey)) {
@@ -379,5 +469,5 @@ export function createNotificationRuntime({ pi, getHasPendingMessages, getIsIdle
   pi.events.on("pi-ask:guard:released", () => {
     void flushPendingNotifications().catch((error) => debug?.("read-only guard release flush failed", error));
   });
-  return { syncRuntimeState, queueOrDeliverNotification, queueOrDeliverLoopExpired, queueOrDeliverMonitorStarted, discardMonitorStarted, discardLoop, discardMonitorSignals, dismissMonitor, flushPendingNotifications, clear };
+  return { snapshot, restore, reconcile, remember, late, syncRuntimeState, queueOrDeliverNotification, queueOrDeliverLoopExpired, queueOrDeliverMonitorStarted, discardMonitorStarted, discardLoop, discardMonitorSignals, dismissMonitor, flushPendingNotifications, clear };
 }

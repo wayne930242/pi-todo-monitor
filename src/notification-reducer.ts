@@ -107,6 +107,10 @@ function cloneState(state: NotificationReducerState): NotificationReducerState {
 }
 
 function canShareDigest(candidate: ReducerNotification, anchor: ReducerNotification): boolean {
+  if (anchor.deliveryGroup === "monitor-terminal") {
+    return candidate.deliveryGroup === "monitor-terminal" && candidate.monitorId === anchor.monitorId &&
+      !!candidate.readOnly === !!anchor.readOnly && candidate.sessionGeneration === anchor.sessionGeneration;
+  }
   return candidate.deliveryGroup === "monitor-state"
     && anchor.deliveryGroup === "monitor-state"
     && candidate.readOnly !== true
@@ -175,7 +179,7 @@ export function reduceNotificationState(
 
     // Routine monitor state is delivered as one current digest. Read-only,
     // dynamic, and other loop notices keep their own delivery contracts.
-    const group = nextNotification.deliveryGroup === "monitor-state"
+    const group = nextNotification.deliveryGroup === "monitor-state" || nextNotification.deliveryGroup === "monitor-terminal"
       ? queued.filter((notification) => canShareDigest(notification, nextNotification))
       : [nextNotification];
     const next = cloneState(state);

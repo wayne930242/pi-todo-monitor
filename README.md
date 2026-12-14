@@ -18,7 +18,8 @@ pi install npm:pi-todo-monitor
 
 Run `/reload` in Pi after installation.
 The new package reads the existing files under `~/.pi/loops/` without a migration.
-Running monitors stop on reload.
+An ordinary reload still stops running monitors.
+Finish any monitors started by the older extension before switching: it has no runner to hand over.
 
 ## Surface
 
@@ -54,7 +55,9 @@ MonitorStop monitorId="1"
 
 The `/monitors` dashboard uses the same top-centered overlay shape as `pi-btw`, so the main chat remains visible behind it. It refreshes live. Use arrows or `j`/`k` to select, then `Enter` to open a dedicated monitor output window (or toggle loop details). Output wraps and the complete captured command output is scrollable: arrows scroll, `PageUp`/`PageDown` page, `Home` goes to the beginning, and `End` follows live output. `Escape` returns to the overview; another `Escape` closes it. Overview actions remain `p` to pause/resume a loop, `s` twice to stop a monitor, and `d` twice to delete a loop.
 
-Full stdout/stderr capture uses private temporary files with bounded in-memory reads. Logs are removed when the monitor is pruned (15 minutes after termination) or the session shuts down, switches, or reloads. They are not a durable archive. `MonitorList` still shows only a bounded tail. Herdr subscription monitors show subscription signals, not the worker's full transcript; use its Herdr tab for that.
+Full stdout/stderr capture uses private files with bounded in-memory reads.
+The owner removes logs when it prunes the monitor (15 minutes after termination) or shuts down normally.
+An explicit handover keeps the runner and its log for the successor. They are not a durable archive. `MonitorList` still shows only a bounded tail. Herdr subscription monitors show subscription signals, not the worker's full transcript; use its Herdr tab for that.
 
 `MonitorCreate.timeout` is an inactivity timeout. Output, JSONL progress, or `MonitorUpdate` renews it. `onDone` creates a direct one-shot loop wake after completion; it does not require another controller subsystem.
 
@@ -64,7 +67,19 @@ Recurring loops expire after seven days. Event and hybrid subscriptions from an 
 
 Read-only loops use the shared guard provided by [`@abhishek944/pi-ask`](https://github.com/abhishek944/pi-ask) 0.2.0 or newer. Pi Ask must be installed and loaded. The guard removes mutating and unknown tools for the complete agent run, checks every tool call again before execution, and restores the previous tools after Pi fully settles. Dynamic read-only loops may call `LoopUpdate` only for the loop that fired. If the guard is missing, a new read-only loop is rejected and a recovered loop is paused rather than running without enforcement. A temporarily busy guard leaves the wake queued until the current restricted run settles.
 
-Loop state is always scoped to one Pi session and persisted under `~/.pi/loops/` as `loops-<session-id>.json`. Loops are never shared between sessions.
+## Waiting on a todo
+
+`MonitorCreate` and `LoopCreate` return a `waitsOn` value, also shown by `MonitorList` and `LoopList`.
+With `pi-todo-ledger` loaded, copy the whole value into the todo, for example:
+
+```text
+todo action="update" id=7 waitsOn="monitor:254e8f04-84f2-4af2-b1f7-3b256156cc64"
+```
+
+A monitor completion or loop wake names the waiting todos, even if their local numbers changed during a handover.
+The link does not mark the todo complete.
+A compatible handover or rotation moves ownership to one successor without running the command again.
+See [transfer and recovery](docs/REFERENCE.md#transfer-and-recovery) before retrying an interrupted handoff.
 
 ## Node API
 

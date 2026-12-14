@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerLoopCommand } from "./commands/loop-command.ts";
 import { registerMonitorsCommand } from "./commands/monitors-command.ts";
+import { JobManager } from "./jobs/manager.ts";
 import { atMaxFires } from "./loop-reducer.ts";
-import { MonitorManager } from "./monitor-manager.ts";
 import { buildLoopExpiredPayload } from "./runtime/loop-events.ts";
-import { createMonitorOnDoneRuntime } from "./runtime/monitor-ondone-runtime.ts";
+import { terminal } from "./runtime/monitor-ondone-runtime.ts";
 import { createNotificationRuntime, type LoopFireEvent } from "./runtime/notification-runtime.ts";
 import { isReadOnlyWakeGuardAvailable } from "./runtime/read-only-guard-runtime.ts";
 import { resolveLoopStorePath } from "./runtime/scope.ts";
@@ -26,35 +26,49 @@ const READ_ONLY_DELIVERY_PENDING_REASON = "Terminal read-only wake is pending de
 function debug(...args: unknown[]) { if (DEBUG) console.error("[pi-loop-monitor]", ...args); }
 
 export default function (pi: ExtensionAPI) {
-  const runtimeId = randomUUID();
-  const runtimeProbeEvent = `pi-loop-monitor:runtime-probe:${runtimeId}`;
-  let sessionGeneration = 0;
+  const runtimeProbeEvent = `pi-loop-monitor:runtime-probe:${randomUUID()}`;
   let latestCtx: ExtensionContext | undefined;
-  let store = new LoopStore(resolveLoopStorePath());
-  const monitorManager = new MonitorManager(pi);
-  const widget = new LoopWidget(store, monitorManager);
-  monitorManager.setOnChange(() => widget.update());
-  const dedicatedMonitorSignalLoops = new Set<string>();
-  const isDedicatedEventLoop = (loopId: string) => dedicatedMonitorSignalLoops.has(loopId);
-
-  function isCurrentExtensionContext(): boolean {
-    try { pi.events.emit(runtimeProbeEvent, { runtimeId, sessionGeneration }); return true; }
-    catch (error) { if (!isStaleExtensionContextError(error)) throw error; debug("dropping stale runtime callback"); return false; }
+  let store = new LoopStore();
+  let scheduler = createScheduler();
+  let triggers = createTriggers();
+  function current(): boolean {
+    try {
+      if (!runtime.active()) return false;
+      pi.events.emit(runtimeProbeEvent, {});
+      return true;
+    } catch (error) { if (!isStaleExtensionContextError(error)) throw error; return false; }
   }
-  function emitExpired(entry: LoopEntry, disposition: LoopExpiryDisposition, source: LoopExpirySource, reason: LoopExpiryReason, generation = sessionGeneration) {
-    if (generation !== sessionGeneration || !isCurrentExtensionContext()) return;
-    triggerSystem.remove(entry.id);
-    notificationRuntime.discardLoop(entry.id);
+  function checkpoint() { runtime.checkpoint(); }
+  function updateWidget() { widget.update(); }
+  const monitors = new JobManager({
+    pi, active: current, checkpoint, update: updateWidget,
+    terminal: monitor => terminal(monitor, { store, notices, remove: id => triggers.remove(id), fire: onLoopFire }),
+    problem: message => latestCtx?.ui.notify(message, "error"),
+  });
+  const widget = new LoopWidget(store, monitors);
+  function emitExpired(entry: LoopEntry, disposition: LoopExpiryDisposition, source: LoopExpirySource, reason: LoopExpiryReason) {
+    if (!current()) return;
+    triggers.remove(entry.id);
+    notices.discardLoop(entry.id);
     const payload = buildLoopExpiredPayload(entry, disposition, source, reason, Date.now());
     try { pi.events.emit("loops:expired", payload); } catch (error) { debug("loops:expired listener failed", error); }
-    void notificationRuntime.queueOrDeliverLoopExpired({ ...payload, sessionGeneration: generation }).catch((error) => debug("expiry notification failed", error));
+    void notices.queueOrDeliverLoopExpired(payload).catch((error) => debug("expiry notification failed", error));
   }
-  function createScheduler(loopStore: LoopStore) { return new CronScheduler(loopStore, (entry, origin) => onLoopFire(entry, undefined, origin), (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), isCurrentExtensionContext); }
-  let scheduler = createScheduler(store);
-  let triggerSystem = new TriggerSystem(pi, scheduler, store, (entry, origin) => onLoopFire(entry, undefined, origin), isDedicatedEventLoop);
+  function createScheduler() {
+    return new CronScheduler(store, (entry, origin) => onLoopFire(entry, undefined, origin),
+      (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), current);
+  }
+  function createTriggers() {
+    return new TriggerSystem(pi, scheduler, store, (entry, origin, data) => {
+      const id = (data as { monitorId?: string } | undefined)?.monitorId;
+      const event = entry.trigger.type === "event" && ["monitor:done", "monitor:finished", "monitor:error"].includes(entry.trigger.source);
+      const monitor = event && id ? monitors.get(id) : undefined;
+      onLoopFire(entry, monitor?.status !== "running" ? monitor : undefined, origin);
+    }, current);
+  }
   const pendingReadOnlyRetirements = new Set<string>();
   function retireReadOnlyLoop(loopId: string) {
-    triggerSystem.remove(loopId);
+    triggers.remove(loopId);
     try {
       store.delete(loopId);
       pendingReadOnlyRetirements.delete(loopId);
@@ -65,88 +79,66 @@ export default function (pi: ExtensionAPI) {
       debug("read-only loop retirement failed", loopId, error);
     }
   }
-  function retryReadOnlyRetirements() {
-    for (const loopId of [...pendingReadOnlyRetirements]) retireReadOnlyLoop(loopId);
-  }
-  function finalizeReadOnlyRetirements() {
-    retryReadOnlyRetirements();
-    pendingReadOnlyRetirements.clear();
-  }
-  function recoverReadOnlyRetirements() {
-    for (const entry of store.list()) {
-      if (entry.status === "paused" && (
-        entry.pause?.reason === READ_ONLY_RETIREMENT_PENDING_REASON
-        || entry.pause?.reason === READ_ONLY_DELIVERY_PENDING_REASON
-      )) retireReadOnlyLoop(entry.id);
-    }
-  }
   function pauseForReadOnlyGuard(entry: LoopEntry, reason: string) {
     if (store.get(entry.id)?.status === "active") {
       store.pause(entry.id, "administrative", `Read-only guard unavailable: ${reason}`);
-      triggerSystem.remove(entry.id);
+      triggers.remove(entry.id);
       widget.update();
     }
-    latestCtx?.ui.notify(
-      `Read-only loop #${entry.id} was paused because pi-ask could not enforce its tool restrictions.`,
-      "error",
-    );
+    latestCtx?.ui.notify(`Read-only loop #${entry.id} was paused because pi-ask could not enforce its tool restrictions.`, "error");
   }
-  const notificationRuntime = createNotificationRuntime({
-    pi,
+  const notices = createNotificationRuntime({
+    pi, active: current, checkpoint,
+    session: () => latestCtx && { id: latestCtx.sessionManager.getSessionId(), entries: () => latestCtx?.sessionManager.getEntries?.() ?? [] },
     getHasPendingMessages: () => latestCtx?.hasPendingMessages() ?? false,
     getIsIdle: () => latestCtx?.isIdle() ?? true,
-    getMonitor: (monitorId) => monitorManager.get(monitorId),
+    getMonitor: (monitorId) => monitors.get(monitorId),
     getLoop: (loopId) => store.get(loopId),
     onReadOnlyGuardUnavailable: (notification, reason) => {
+      if (notification.waitOnly) return;
       const entry = store.get(notification.loopId);
       if (!entry) return;
       if (!notification.recurring || notification.fireLimitReached) retireReadOnlyLoop(notification.loopId);
       else pauseForReadOnlyGuard(entry, reason);
     },
     onReadOnlyNotificationDelivered: (notification) => {
-      if (notification.recurring && !notification.fireLimitReached) return;
+      if (notification.waitOnly || (notification.recurring && !notification.fireLimitReached)) return;
       retireReadOnlyLoop(notification.loopId);
     },
-    onReadOnlyTerminalNotificationDiscarded: (notification) => retireReadOnlyLoop(notification.loopId),
+    onReadOnlyTerminalNotificationDiscarded: (notification) => { if (!notification.waitOnly) retireReadOnlyLoop(notification.loopId); },
     debug,
-  });
-  const monitorOnDoneRuntime = createMonitorOnDoneRuntime({ monitorManager, getLoop: (id) => store.get(id), deleteLoop: (id) => { store.delete(id); }, onLoopFire, isContextCurrent: isCurrentExtensionContext, debug });
-
-  const dismissLoopNotifications = (loopId: string) => notificationRuntime.discardLoop(loopId);
-
-  registerMonitorsCommand({
-    pi, getStore: () => store, getMonitorManager: () => monitorManager, getTriggerSystem: () => triggerSystem, updateWidget: () => widget.update(),
-    onDynamicLoopActivated: onLoopFire,
-    onLoopStopped: dismissLoopNotifications,
-    onMonitorStopping: (monitorId) => notificationRuntime.discardMonitorSignals(monitorId),
   });
 
   function emitLoopFire(entry: LoopEntry, monitor?: MonitorEntry) {
-    const event: LoopFireEvent = { loopId: entry.id, prompt: entry.prompt, trigger: entry.trigger, timestamp: Date.now(), readOnly: entry.readOnly, recurring: entry.recurring, persistent: entry.recurring, dynamic: entry.dynamic, fireLimitReached: atMaxFires(entry), sessionGeneration, monitorOutcome: monitor ? { monitorId: monitor.id, status: monitor.status, exitCode: monitor.exitCode, stopReason: monitor.stopReason, reportedOutcome: monitor.reportedOutcome, outputLines: monitor.outputLines } : undefined };
-    void notificationRuntime.queueOrDeliverNotification(event)
-      .catch((error) => debug("loop notification delivery failed", entry.id, error));
+    const timestamp = Date.now();
+    const waitIds = entry.waitId ? [entry.waitId] : [];
+    if (monitor?.waitId && monitor.status !== "running" && monitor.stopReason !== "manual") waitIds.push(monitor.waitId);
+    if (entry.waitId) notices.remember({ waitId: entry.waitId, loopId: entry.id, at: timestamp, readOnly: entry.readOnly,
+      monitorId: monitor?.id, summary: `Loop #${entry.id} already fired. Inspect the waiting todo before continuing.` });
+    const event: LoopFireEvent = { loopId: entry.id, waitIds, prompt: entry.prompt, trigger: entry.trigger, timestamp, readOnly: entry.readOnly,
+      recurring: entry.recurring, persistent: entry.recurring, dynamic: entry.dynamic, fireLimitReached: atMaxFires(entry),
+      monitorOutcome: monitor ? { monitorId: monitor.id, status: monitor.status, exitCode: monitor.exitCode,
+        stopReason: monitor.stopReason, reportedOutcome: monitor.reportedOutcome, outputLines: monitor.outputLines } : undefined };
+    void notices.queueOrDeliverNotification(event).catch(error => debug("loop notification delivery failed", entry.id, error));
     pi.events.emit("loop:fire", structuredClone(event));
   }
   function onLoopFire(entry: LoopEntry, monitor?: MonitorEntry, origin: LoopFireOrigin = monitor ? "monitor" : "dynamic") {
-    if (!isCurrentExtensionContext()) return;
-    const current = store.get(entry.id);
-    if (current?.status !== "active") { triggerSystem.remove(entry.id); return; }
-    if (current.readOnly && !isReadOnlyWakeGuardAvailable(pi)) {
-      pauseForReadOnlyGuard(current, "pi-ask guard unavailable");
+    if (!current()) return;
+    const live = store.get(entry.id);
+    if (live?.status !== "active") { triggers.remove(entry.id); return; }
+    if (live.readOnly && !isReadOnlyWakeGuardAvailable(pi)) {
+      pauseForReadOnlyGuard(live, "pi-ask guard unavailable");
       return;
     }
-    if (atMaxFires(current)) { triggerSystem.remove(current.id); store.delete(current.id); widget.update(); return; }
-    const fired = store.fire(current.id, origin);
+    if (atMaxFires(live)) { triggers.remove(live.id); store.delete(live.id); widget.update(); return; }
+    const fired = store.fire(live.id, origin);
     if (!fired) return;
-    const firedAt = Date.now();
-    const updated = fired.trigger.type === "dynamic" ? store.updateDynamic(fired.id, { dynamic: { awaitingUpdate: true, nextWakeAt: undefined, lastUpdatedAt: firedAt } }) ?? fired : fired;
+    const updated = fired.trigger.type === "dynamic" ? store.updateDynamic(fired.id, { dynamic: { awaitingUpdate: true, nextWakeAt: undefined, lastUpdatedAt: Date.now() } }) ?? fired : fired;
     const delivered = { ...updated, prompt: entry.prompt };
-    if (atMaxFires(delivered) && !delivered.readOnly) { triggerSystem.remove(delivered.id); store.delete(delivered.id); widget.update(); }
-    else if (delivered.readOnly && (!delivered.recurring || atMaxFires(delivered))) {
-      triggerSystem.remove(delivered.id);
-      try {
-        store.pause(delivered.id, "administrative", READ_ONLY_DELIVERY_PENDING_REASON);
-      } catch (error) {
+    if (delivered.readOnly && (!delivered.recurring || atMaxFires(delivered))) {
+      triggers.remove(delivered.id);
+      try { store.pause(delivered.id, "administrative", READ_ONLY_DELIVERY_PENDING_REASON); }
+      catch (error) {
         debug("terminal read-only delivery marker failed", delivered.id, error);
         retireReadOnlyLoop(delivered.id);
         latestCtx?.ui.notify(`Read-only loop #${delivered.id} could not be safely delivered and was retired.`, "error");
@@ -154,50 +146,58 @@ export default function (pi: ExtensionAPI) {
       }
     }
     emitLoopFire(delivered, monitor);
+    if (atMaxFires(delivered) && !delivered.readOnly) { triggers.remove(delivered.id); store.delete(delivered.id); widget.update(); }
   }
-
-  registerSessionRuntimeHooks({
-    pi, getSessionGeneration: () => sessionGeneration, advanceSessionGeneration: () => ++sessionGeneration,
-    recreateSessionStore: (sessionId) => { dedicatedMonitorSignalLoops.clear(); store = new LoopStore(resolveLoopStorePath(sessionId)); widget.setStore(store); scheduler = createScheduler(store); triggerSystem = new TriggerSystem(pi, scheduler, store, (entry, origin) => onLoopFire(entry, undefined, origin), isDedicatedEventLoop); },
-    getStore: () => store, getScheduler: () => scheduler, getTriggerSystem: () => triggerSystem,
-    setLatestCtx: (ctx) => { latestCtx = ctx; }, setSessionId: () => {}, widget, notificationRuntime,
-    flushPendingNotifications: notificationRuntime.flushPendingNotifications, retryReadOnlyRetirements, finalizeReadOnlyRetirements, recoverReadOnlyRetirements, shutdownMonitors: () => monitorManager.shutdown(), isContextCurrent: isCurrentExtensionContext,
-    emitLoopExpired: (entry, disposition, reason, generation) => emitExpired(entry, disposition, "session_recovery", reason, generation),
-  });
-
-  pi.events.on("monitor:started", async (event: unknown) => { const data = event as { monitorId?: string; command?: string; description?: string; timestamp?: number }; if (data.monitorId && data.command) await notificationRuntime.queueOrDeliverMonitorStarted({ monitorId: data.monitorId, command: data.command, description: data.description, timestamp: data.timestamp ?? Date.now(), sessionGeneration }); });
-  pi.events.on("monitor:finished", (event: unknown) => { const id = (event as { monitorId?: string }).monitorId; if (!id) return; notificationRuntime.discardMonitorStarted(id); notificationRuntime.discardMonitorSignals(id); });
-
-  registerLoopTools({ pi, getStore: () => store, getTriggerSystem: () => triggerSystem, getScheduler: () => scheduler, getMonitorManager: () => monitorManager, updateWidget: () => widget.update(), isReadOnlyGuardAvailable: () => isReadOnlyWakeGuardAvailable(pi), onDynamicLoopActivated: onLoopFire, onLoopStopped: dismissLoopNotifications });
-  registerMonitorTools({
-    pi, getStore: () => store, getMonitorManager: () => monitorManager, updateWidget: () => widget.update(),
-    handleMonitorDoneLoop: (doneLoop, monitorId) => monitorOnDoneRuntime.register(doneLoop, monitorId),
-    handleMonitorSignalLoop: (signalLoop, monitorId) => {
-      dedicatedMonitorSignalLoops.add(signalLoop.id);
-      const generation = sessionGeneration;
-      const unsubscribe = pi.events.on("monitor:signal", (event: unknown) => {
-        const data = event as { monitorId?: string; outcome?: unknown };
-        if (data.monitorId !== monitorId || generation !== sessionGeneration || !isCurrentExtensionContext()) return;
-        const current = store.get(signalLoop.id);
-        const monitor = monitorManager.get(monitorId);
-        if (current?.status !== "active" || monitor?.status !== "running") return;
-        if (Date.now() >= current.expiresAt) {
-          const expired = store.expireEntry(current.id, Date.now());
-          dedicatedMonitorSignalLoops.delete(current.id);
-          if (expired) emitExpired(expired.entry, expired.disposition, "scheduler", "expires_at");
-          unsubscribe();
-          return;
-        }
-        onLoopFire({ ...current, prompt: `${current.prompt}\nMonitor #${monitorId} signal (untrusted command output): ${JSON.stringify(data.outcome)}. The monitor remains subscribed; do not recreate it for this signal.` }, monitor);
-      });
-      monitorManager.onTerminal(monitorId, () => {
-        unsubscribe();
-        dedicatedMonitorSignalLoops.delete(signalLoop.id);
-        if (generation === sessionGeneration && isCurrentExtensionContext()) { store.delete(signalLoop.id); notificationRuntime.discardLoop(signalLoop.id); widget.update(); }
-      });
+  const runtime = registerSessionRuntimeHooks({
+    pi, monitors, notices, current,
+    open(id) {
+      store = new LoopStore(resolveLoopStorePath(id));
+      widget.setStore(store);
+      scheduler = createScheduler();
+      triggers = createTriggers();
+      return { store, scheduler, triggers };
     },
-    onMonitorStopping: (monitorId) => notificationRuntime.discardMonitorSignals(monitorId),
-    onMonitorDismiss: (monitorId) => notificationRuntime.dismissMonitor(monitorId),
+    setContext(ctx) { latestCtx = ctx; if (ctx) widget.setUICtx(ctx.ui); },
+    paint: updateWidget,
+    retire() { for (const id of pendingReadOnlyRetirements) retireReadOnlyLoop(id); },
+    recover() {
+      for (const entry of store.list()) {
+        if (entry.status === "paused" && (entry.pause?.reason === READ_ONLY_RETIREMENT_PENDING_REASON ||
+          entry.pause?.reason === READ_ONLY_DELIVERY_PENDING_REASON)) retireReadOnlyLoop(entry.id);
+      }
+    },
+    expire: (entry, disposition, reason) => emitExpired(entry, disposition, "session_recovery", reason),
   });
-  registerLoopCommand({ pi, getStore: () => store, getTriggerSystem: () => triggerSystem, updateWidget: () => widget.update(), onDynamicLoopActivated: onLoopFire, onLoopStopped: dismissLoopNotifications });
+  pi.events.on("monitor:started", (event: unknown) => {
+    const data = event as { monitorId?: string; command?: string; description?: string; timestamp?: number };
+    if (current() && data.monitorId && data.command) void notices.queueOrDeliverMonitorStarted({ monitorId: data.monitorId, command: data.command, description: data.description, timestamp: data.timestamp ?? Date.now() });
+  });
+  pi.events.on("monitor:finished", (event: unknown) => {
+    const id = (event as { monitorId?: string }).monitorId;
+    if (!id || !current()) return;
+    notices.discardMonitorStarted(id);
+    notices.discardMonitorSignals(id);
+  });
+  pi.events.on("monitor:signal", (event: unknown) => {
+    const data = event as { monitorId?: string; outcome?: unknown };
+    if (!data.monitorId || !current()) return;
+    const monitor = monitors.get(data.monitorId);
+    if (!monitor?.waitId || monitor.status !== "running") return;
+    for (const entry of store.list()) {
+      if (entry.monitorWaitId !== monitor.waitId || entry.trigger.type !== "event" || entry.trigger.source !== "monitor:signal" || entry.status !== "active") continue;
+      if (scheduler.expire(entry)) continue;
+      onLoopFire({ ...entry, prompt: `${entry.prompt}\nMonitor #${data.monitorId} signal (untrusted command output): ${JSON.stringify(data.outcome)}. The monitor remains subscribed; do not recreate it for this signal.` }, monitor);
+    }
+  });
+  const shared = {
+    pi, updateWidget,
+    getStore: () => { if (!current()) throw new Error("Monitor custody transferred or inactive"); return store; },
+    getMonitorManager: () => { if (!current()) throw new Error("Monitor custody transferred or inactive"); return monitors; },
+    getTriggerSystem: () => triggers, onDynamicLoopActivated: onLoopFire, onLoopStopped: notices.discardLoop,
+    onMonitorStopping: notices.discardMonitorSignals,
+  };
+  registerMonitorsCommand(shared);
+  registerLoopCommand(shared);
+  registerLoopTools({ ...shared, getScheduler: () => scheduler, isReadOnlyGuardAvailable: () => isReadOnlyWakeGuardAvailable(pi) });
+  registerMonitorTools({ ...shared, onMonitorDismiss: notices.dismissMonitor });
 }

@@ -28,3 +28,16 @@ assert.equal((await execute("LoopCreate", args)).details.tone, "success");
 assert.match((await execute("LoopList")).content[0].text, /#1 \[active\] Check the build/);
 assert.equal((await execute("LoopDelete", { id: "1" })).details.tone, "success");
 assert.equal((await execute("LoopList")).details.summary, "No loops");
+
+// A .ts entry inside node_modules must select the packaged JS runner.
+const started = await execute("MonitorCreate", { command: "printf packaged", timeout: 0 });
+assert.match(started.details.waitId, /^monitor:/);
+let listed;
+for (let i = 0; i < 100; i++) {
+  await new Promise(resolve => setTimeout(resolve, 50));
+  listed = await execute("MonitorList");
+  if (listed.content[0].text.includes("[completed]")) break;
+}
+assert.match(listed.content[0].text, /\[completed\].*exit=0/);
+assert.match(listed.content[0].text, /\| packaged/);
+assert.equal(listed.details.waits[0].waitId, started.details.waitId);

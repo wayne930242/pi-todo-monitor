@@ -1,0 +1,241 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { MAX_RUNNING_MONITORS, MONITOR_RETENTION_MS } from "../monitor-manager.ts";
+import { MonitorOutputLog } from "../monitor-output-log.ts";
+import type { MonitorEntry, MonitorProgress } from "../types.ts";
+import { directory, type JobRef, type JobSnapshot, privateDirectory, root, snapshot, writeRecord } from "./files.ts";
+
+interface Job {
+  ref: JobRef;
+  entry: MonitorEntry;
+  stamp?: string;
+  captureError?: string;
+  stopping?: Promise<boolean>;
+}
+interface JobOptions {
+  pi: ExtensionAPI;
+  active(): boolean;
+  checkpoint(): void;
+  update(): void;
+  terminal(entry: MonitorEntry): void;
+  problem(message: string): void;
+}
+
+function placeholder(ref: JobRef): MonitorEntry {
+  const { id, waitId, startedAt, timeout } = ref;
+  return { id, waitId, startedAt, timeout, command: "[background command]", status: "running", outputBuffer: [], outputLines: 0 };
+}
+
+// Never launch a command from a custody snapshot. The inherited, unlinked fd
+// also works if the source exits before the runner has even started reading.
+function spawnOnce(job: Job) {
+  const dir = directory(job.ref.waitId);
+  privateDirectory(root, true);
+  mkdirSync(dir, { mode: 0o700 });
+  writeRecord(join(dir, "state"), { entry: placeholder(job.ref), signal: 0 }, true);
+  const path = join(dir, "input");
+  const fd = openSync(path, "wx+", 0o600);
+  try {
+    unlinkSync(path);
+    const bytes = Buffer.from(JSON.stringify({ job: job.ref, command: job.entry.command }));
+    for (let offset = 0; offset < bytes.length;) {
+      const n = writeSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!n) throw new Error("Cannot write monitor launch descriptor");
+      offset += n;
+    }
+    // Node will not strip TS inside node_modules. Packed sources use the
+    // matching compiled runner; a source checkout needs no prior build.
+    const module = new URL(import.meta.url);
+    const packed = module.pathname.includes("/node_modules/") && module.pathname.endsWith(".ts");
+    const script = fileURLToPath(new URL(packed ? "../../dist/jobs/runner.js" : module.pathname.endsWith(".ts") ? "./runner.ts" : "./runner.js", module));
+    if (!existsSync(script)) throw new Error("Monitor runner not installed");
+    const child = spawn(process.execPath, [script], { stdio: [fd, "ignore", "ignore"], detached: true, windowsHide: true });
+    child.on("error", () => {
+      if (existsSync(join(dir, "started")) || !existsSync(dir)) return;
+      writeRecord(join(dir, "state"), { entry: { ...placeholder(job.ref), status: "error", completedAt: Date.now() }, signal: 0 }, true);
+    });
+    child.unref();
+  } finally { closeSync(fd); }
+}
+
+/** Observer of independently running commands. It owns no signalable PIDs. */
+export class JobManager {
+  private readonly jobs = new Map<string, Job>();
+  private timer?: ReturnType<typeof setInterval>;
+  private nextId = 1;
+  private fault?: string;
+  private readonly options: JobOptions;
+  constructor(options: JobOptions) { this.options = options; }
+
+  refs() { return [...this.jobs.values()].map(job => job.ref); }
+  list() { return [...this.jobs.values()].map(job => job.entry); }
+  get(id: string) { return this.jobs.get(id)?.entry; }
+  readOutput(id: string, offset?: number) {
+    const job = this.jobs.get(id);
+    if (!job) throw new Error("Monitor output is no longer available");
+    return MonitorOutputLog.readFile(join(directory(job.ref.waitId), "output.log"), offset, job.captureError);
+  }
+
+  create(command: string, description?: string, timeout = 300000): MonitorEntry {
+    if (!this.options.active()) throw new Error("Monitor transfer in progress");
+    if (this.list().filter(m => m.status === "running").length >= MAX_RUNNING_MONITORS) throw new Error("Maximum of 25 running monitors reached");
+    if (!Number.isFinite(timeout) || timeout < 0) throw new Error("Monitor timeout must be a finite nonnegative number");
+    const ref: JobRef = { id: String(this.nextId++), waitId: `monitor:${randomUUID()}`, timeout, startedAt: Date.now() };
+    const entry = { ...placeholder(ref), command, description };
+    this.jobs.set(ref.id, { ref, entry });
+    return entry;
+  }
+
+  launch(id: string) {
+    const job = this.jobs.get(id)!;
+    this.options.checkpoint();
+    spawnOnce(job);
+    this.observe();
+    const { command, description, timeout, startedAt } = job.entry;
+    try { this.options.pi.events.emit("monitor:started", { monitorId: id, command, description, timeout, timestamp: startedAt }); }
+    catch { this.options.problem(`Monitor #${id} is running but its start notice failed. Do not restart it.`); }
+  }
+  rollback(id: string) {
+    this.jobs.delete(id);
+    this.options.checkpoint();
+  }
+
+  restore(refs: JobRef[], nextId: number) {
+    this.detach();
+    this.nextId = nextId;
+    for (const ref of refs) {
+      // A queued completion is flushable immediately after claim. Do not
+      // mistake it for a running monitor while waiting for the first refresh.
+      const saved = ref.handled ? verifyJob(ref) : undefined;
+      this.jobs.set(ref.id, { ref, entry: saved?.entry ?? placeholder(ref), captureError: saved?.captureError });
+      this.nextId = Math.max(this.nextId, Number(ref.id) + 1);
+    }
+    if (refs.length) this.observe();
+  }
+  get counter() { return this.nextId; }
+  private observe() {
+    this.timer ??= setInterval(() => this.refresh(), 250);
+    this.timer.unref();
+  }
+  detach() {
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.jobs.clear();
+    this.fault = undefined;
+  }
+  unresolved(): string[] {
+    const errors = this.fault ? [this.fault] : [];
+    for (const { ref, stopping } of this.jobs.values()) {
+      if (stopping) errors.push(`Monitor #${ref.id} is stopping; retry after it settles`);
+      try { verifyJob(ref); } catch { errors.push(`Monitor #${ref.id} has no verifiable runner or terminal record; inspect before retrying`); }
+    }
+    return errors;
+  }
+  refresh() {
+    if (!this.jobs.size || !this.options.active()) return;
+    let problem: string | undefined;
+    for (const job of this.jobs.values()) {
+      try {
+        if (job.ref.handled && (job.entry.completedAt ?? Infinity) + MONITOR_RETENTION_MS <= Date.now()) {
+          this.jobs.delete(job.ref.id);
+          this.options.checkpoint();
+          this.cleanup(job);
+          this.options.update();
+          continue;
+        }
+        if (job.ref.handled && job.entry.status !== "running") continue;
+        const stat = statSync(join(directory(job.ref.waitId), "state"));
+        const stamp = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+        if (stamp === job.stamp && Date.now() - stat.mtimeMs < 60_000) continue;
+        const current = verifyJob(job.ref);
+        this.consume(job, current);
+        job.stamp = stamp;
+      } catch {
+        problem = `Monitor #${job.ref.id} custody is uncertain. Inspect the runner and storage; no command was replayed.`;
+      }
+    }
+    if (problem && this.fault !== problem) this.options.problem(problem);
+    this.fault = problem;
+    if (!this.jobs.size) { clearInterval(this.timer); this.timer = undefined; }
+  }
+  private consume(job: Job, current: JobSnapshot) {
+    const { ref, entry: old } = job;
+    const entry = { ...current.entry, command: old.command, description: old.description };
+    job.entry = entry;
+    job.captureError = current.captureError;
+    if (ref.handled) return;
+    const payload = { monitorId: ref.id, outputLines: entry.outputLines, reportedOutcome: entry.reportedOutcome, exitCode: entry.exitCode };
+    const emit = (name: string, extra: object) => this.options.pi.events.emit(name, { ...payload, ...extra });
+    if (entry.outputLines > old.outputLines) emit("monitor:output", {
+      line: entry.outputBuffer.at(-1), droppedLines: entry.outputLines - old.outputLines - 1, timestamp: entry.lastOutputAt,
+    });
+    if (entry.status === "running") {
+      if (current.signal > (ref.signal ?? 0) && entry.reportedOutcome) {
+        emit("monitor:signal", { outcome: entry.reportedOutcome, revision: current.signal, timestamp: Date.now() });
+        ref.signal = current.signal;
+        this.options.checkpoint();
+      }
+    } else {
+      emit("monitor:finished", { status: entry.status, reason: entry.stopReason });
+      if (entry.stopReason !== "manual") emit(entry.status === "completed" ? "monitor:done" : "monitor:error",
+        entry.stopReason === "timeout" ? { error: `No monitor activity for ${entry.timeout}ms` } : {});
+      this.options.terminal(entry);
+      ref.handled = true;
+      this.options.checkpoint();
+    }
+    this.options.update();
+  }
+  updateProgress(id: string, progress: Omit<MonitorProgress, "source" | "updatedAt">) {
+    const job = this.jobs.get(id);
+    if (job?.entry.status !== "running" || !this.options.active()) return;
+    writeRecord(join(directory(job.ref.waitId), "progress"), progress);
+    job.entry.progress = { ...job.entry.progress, ...progress, source: "agent", updatedAt: Date.now() };
+    return job.entry;
+  }
+  async stop(id: string) {
+    const job = this.jobs.get(id);
+    if (!job || !this.options.active()) return false;
+    if (job.stopping) return job.stopping;
+    if (job.entry.status !== "running") return false;
+    job.stopping = this.requestStop(job).finally(() => { job.stopping = undefined; });
+    return job.stopping;
+  }
+  private async requestStop(job: Job, shutdown = false) {
+    const start = Date.now();
+    const path = join(directory(job.ref.waitId), "stop");
+    if (!existsSync(path)) writeRecord(path, true, true);
+    while (Date.now() - start < 8_000) {
+      const current = snapshot(job.ref);
+      if (current.entry.status !== "running") {
+        if (!shutdown && this.options.active()) this.consume(job, current);
+        return current.entry.stopReason === "manual";
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(`Monitor #${job.ref.id} did not confirm stop; inspect the runner`);
+  }
+  private cleanup(job: Job) {
+    rmSync(directory(job.ref.waitId), { recursive: true, force: true });
+  }
+  async shutdown() {
+    const jobs = [...this.jobs.values()];
+    this.detach();
+    await Promise.all(jobs.map(async job => {
+      if (job.entry.status === "running") await (job.stopping ?? this.requestStop(job, true));
+      this.cleanup(job);
+    }));
+  }
+}
+
+export function verifyJob(ref: JobRef) {
+  const value = snapshot(ref);
+  if (ref.handled && value.entry.status === "running") throw new Error("Terminal record went backwards");
+  if (value.entry.status === "running" && Date.now() - statSync(join(directory(ref.waitId), "state")).mtimeMs > 60_000) {
+    throw new Error("No recent runner heartbeat");
+  }
+  return value;
+}

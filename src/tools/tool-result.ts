@@ -15,6 +15,8 @@ export interface ToolDisplayDetails {
   summary: string;
   expanded?: string[];
   expandable?: boolean;
+  waitId?: string;
+  waits?: Array<{ id: string; waitId?: string }>;
 }
 
 export function displayRows(rows: string[], limit = 8): string[] {

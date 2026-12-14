@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { MonitorManager } from "../monitor-manager.ts";
+import type { JobManager } from "../jobs/manager.ts";
 import type { LoopStore } from "../store.ts";
 import type { LoopEntry } from "../types.ts";
 import { MonitorsDashboard } from "../ui/monitors-dashboard.ts";
@@ -13,7 +13,7 @@ interface TriggerSystemLike {
 export interface MonitorsCommandOptions {
   pi: ExtensionAPI;
   getStore: () => LoopStore;
-  getMonitorManager: () => MonitorManager;
+  getMonitorManager: () => JobManager;
   getTriggerSystem: () => TriggerSystemLike;
   updateWidget: () => void;
   onDynamicLoopActivated?: (entry: LoopEntry) => void;

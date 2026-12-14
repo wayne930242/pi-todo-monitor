@@ -30,6 +30,9 @@ export interface DynamicLoopState {
 
 export interface LoopEntry {
   id: string;
+  waitId?: string;
+  /** Only for a monitor's dedicated signal, timeout, or completion loop. */
+  monitorWaitId?: string;
   prompt: string;
   trigger: Trigger;
   status: LoopStatus;
@@ -53,6 +56,7 @@ export interface CommandReportedOutcome {
 
 export interface MonitorEntry {
   id: string;
+  waitId?: string;
   command: string;
   description?: string;
   timeout: number;

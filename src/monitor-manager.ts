@@ -1,7 +1,6 @@
 
 import { type ChildProcess, spawn as nodeSpawn, type SpawnOptions } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { MonitorOutputLog, type MonitorOutputPage } from "./monitor-output-log.ts";
 import {
   type MonitorReducerEvent,
@@ -16,6 +15,7 @@ export type SpawnFn = (command: string, args: string[], options: SpawnOptions) =
 export interface MonitorManagerOptions {
   platform?: NodeJS.Platform;
   taskkillSpawn?: SpawnFn;
+  outputDirectory?: string;
 }
 
 const OUTPUT_EVENT_INTERVAL_MS = 1000;
@@ -37,11 +37,16 @@ export class MonitorManager {
   private readonly stopPromises = new Map<string, Promise<boolean>>();
   private shuttingDown = false;
 
+  private readonly emitEvent: (event: string, payload: unknown) => void;
+  private readonly outputDirectory?: string;
+
   constructor(
-    private pi: ExtensionAPI,
+    emitEvent: (event: string, payload: unknown) => void,
     spawnFn?: SpawnFn,
     options: MonitorManagerOptions = {},
   ) {
+    this.emitEvent = emitEvent;
+    this.outputDirectory = options.outputDirectory;
     this.spawnFn = spawnFn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
     this.platform = options.platform ?? process.platform;
     this.taskkillSpawn = options.taskkillSpawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
@@ -102,7 +107,7 @@ export class MonitorManager {
   private emit(event: string, payload: unknown): void {
     if (this.shuttingDown) return;
     try {
-      this.pi.events.emit(event, payload);
+      this.emitEvent(event, payload);
     } catch (error) {
       if (!isStaleExtensionContextError(error)) throw error;
     }
@@ -172,6 +177,7 @@ export class MonitorManager {
       }
     }
 
+    if (!Number.isSafeInteger(bp.pid) || bp.pid <= 1) return;
     try {
       process.kill(-bp.pid, signal);
     } catch {
@@ -221,7 +227,7 @@ export class MonitorManager {
     const entry = result.state.monitorsById[id]!;
 
     const abortController = new AbortController();
-    const log = new MonitorOutputLog();
+    const log = new MonitorOutputLog(this.outputDirectory);
     let child: ChildProcess;
     try {
       child = this.spawnFn("sh", ["-c", command], {
@@ -368,6 +374,8 @@ export class MonitorManager {
       .sort((a, b) => Number(a.id) - Number(b.id));
   }
 
+  outputError(id: string): string | undefined { return this.outputLogs.get(id)?.captureError; }
+
   readOutput(id: string, offset?: number): MonitorOutputPage {
     const log = this.outputLogs.get(id);
     if (!log) throw new Error("Monitor output is no longer available");
@@ -418,7 +426,7 @@ export class MonitorManager {
 
   private async stopProcess(id: string, reason: "manual" | "timeout"): Promise<boolean> {
     const bp = this.processes.get(id);
-    if (!bp || bp.entry.status !== "running") return false;
+    if (bp?.entry.status !== "running") return false;
 
     this.clearDeadline(bp);
     this.emitOutputProgress(id, bp);
@@ -513,7 +521,7 @@ export class MonitorManager {
 
   updateProgress(id: string, progress: Omit<MonitorProgress, "source" | "updatedAt">): MonitorEntry | undefined {
     const bp = this.processes.get(id);
-    if (!bp || bp.entry.status !== "running") return undefined;
+    if (bp?.entry.status !== "running") return undefined;
     this.applyProgress(id, { ...progress, source: "agent" });
     return this.get(id);
   }

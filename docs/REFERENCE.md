@@ -9,41 +9,134 @@ The extension keeps the `pi-loop-monitor` message type and guard identifiers, th
 
 ## Ownership
 
-`LoopStore` exclusively owns persisted loop state under `~/.pi/loops/`. `MonitorManager` owns process-local monitor state. Notification buffers are memory-only; routine monitor signals hold one latest state per subscription, and delivery revalidates the source before sending. When a session shuts down, discarded one-shot and final bounded read-only notifications retire their controllers instead of leaving already-fired state to run again. This package has no task store, task or subagent RPC, workflow state, orchestration state, or controller-routing runtime.
+`LoopStore` keeps each session's controllers in `~/.pi/loops/loops-<session-id>.json`.
+A private directory, `~/.pi/loops/monitor-v1/`, holds the SQLite custody record and one directory per monitor.
+Only the current session runtime can change its work or send a wake.
+A replacement runtime for the same session supersedes the old runtime.
+Use one local filesystem and one Pi writer per session file.
+
+## Transfer and recovery
+
+A coordinating extension emits `pi.events.emit("todo-monitor:transfer", q)` with `{ v: 1, op, mode, from, to?, transferId? }`.
+The active runtime sets `q.out` synchronously to `{ ok, active?, transferId?, unresolved? }`.
+Session IDs are exact Pi IDs, not prefixes or paths.
+The reply contains no commands or output.
+
+```mermaid
+stateDiagram-v2
+    local --> offered: prepare
+    aborted --> offered: prepare
+    offered --> aborted: abort
+    offered --> claimed: claim
+```
+
+1. The source calls `probe` to check for work, including paused loops and pending notices.
+   If `active` is false, there is nothing to prepare.
+   A missing reply or `ok: false` does not authorize closing the source.
+2. `prepare` records the schedules, pending wakes and runner identities before the source stops delivering.
+   For `mode: "handover"`, the source names `to`.
+   For `mode: "rotate"`, it omits `to`; Pi's `session_shutdown` must name the new session file, and `session_start` in the successor must name the previous file.
+3. The designated successor calls `claim` with `from` and `to`.
+   Rotation also requires the UUID returned by `prepare`.
+   A claim and an `abort` compete in one SQLite transaction.
+   If the successor exits while installing the schedule file, reopening that session finishes the installation from the saved snapshot.
+4. The source can check `receipt` with `to` and `transferId` or cancel an unclaimed offer with `abort` and `transferId`.
+   A retry of the same operation cannot create a second owner.
+   After a claim, the source cannot take the work back, even if the reply arrives late.
+
+Keep both session files until adoption is confirmed.
+A missing runner, a pending stop, an unconfirmed Pi message, a nonempty destination or a missing read-only guard can block a transfer.
+Inspect the original job and retry the same transfer after resolving the reported problem.
+Never rerun a command to recover its monitor.
+An ordinary quit, reload or switch without a prepared offer still stops running commands.
+
+## Todo waits
+
+The create and list tools expose `monitor:<uuid>` and `loop:<uuid>` using lowercase UUIDv4 values.
+Existing loop files receive identities under the loop store lock.
+The monitor reads the active ledger's `todo:waits` reply and rechecks it on `todo:changed` and at delivery.
+Only an exact link with a nonempty todo UID routes a wake.
+A pending completion, matching event loops and the linked todos share one wake when their tool restrictions agree.
+Pi's custom message records the notice IDs and the todo UIDs; recovery checks those entries before resending queued work.
+A new UID linked after completion can still wake during the seven-day history window.
+A plain-text wait never starts a command or creates a schedule.
 
 ## Loops
 
-Triggers are cron, event, hybrid, or dynamic. Loops can be active or paused and may have an administrative or controller-limit pause record. Recurring controllers expire after seven days. Event and hybrid subscriptions created in an older session are retired on recovery. Retirement invalidates queued nonterminal wakes for that source, emits `loops:expired`, and queues a hidden idle-safe expiry notification; one-shot, max-fires, and read-only terminal receipts keep their existing delivery behavior.
+Triggers are cron, event, hybrid, or dynamic.
+Loops can be active or paused and may have an administrative or controller-limit pause record.
+An ordinary session restart retires old event and hybrid subscriptions.
+A transfer preserves subscriptions, paused controllers, pending debounce timers and the next scheduled fire.
+Retirement invalidates queued nonterminal wakes for that source, emits `loops:expired`, and queues a hidden expiry notification for idle delivery.
 
-Dynamic loops preserve goal, state, metrics, done criteria, iteration, and optional next wake time. Each dynamic wake sets `awaitingUpdate`; `LoopUpdate` clears it or completes/pauses the controller with a compare-and-set guard.
+Dynamic loops preserve goal, state, metrics, done criteria, iteration, and optional next wake time.
+Each dynamic wake sets `awaitingUpdate`; `LoopUpdate` clears it or completes or pauses the controller with a compare-and-set guard.
 
-Read-only wakes acquire guard protocol version 1 from the separately loaded `@abhishek944/pi-ask` extension before notification delivery. The guard narrows active tools and enforces the same rules again at `tool_call`. Approved tools are repository reads, bounded web lookups, `LoopList`, and `MonitorList`; dynamic wakes additionally receive `LoopUpdate` constrained to the firing loop ID. Guard acquisition is acknowledged synchronously. A busy guard leaves the wake queued until the active restricted run settles. A missing or invalid guard fails closed: creation is rejected when possible, and recovered loops are paused rather than delivered unrestricted. Pi Ask owns restoration on `agent_settled` and session shutdown.
+Read-only wakes acquire guard protocol version 1 from the separately loaded `@abhishek944/pi-ask` extension before notification delivery.
+The guard narrows active tools and enforces the same rules again at `tool_call`.
+Approved tools are repository reads, bounded web lookups, `LoopList`, and `MonitorList`; dynamic wakes additionally receive `LoopUpdate` constrained to the firing loop ID.
+Guard acquisition is acknowledged synchronously.
+A busy guard leaves the wake queued until the active restricted run settles.
+A missing or invalid guard fails closed: creation is rejected when possible, and recovered loops are paused instead of delivered unrestricted.
+Pi Ask owns restoration on `agent_settled` and session shutdown.
 
-Loop persistence uses PID locks with stale-owner detection, unique temporary snapshots, file and directory fsync, atomic rename, and previous-snapshot recovery. Corruption fails visibly when no valid snapshot remains.
-
-Loops are always session-scoped and persisted as `~/.pi/loops/loops-<session-id>.json`; they are never shared between Pi sessions. There is no memory-only or shared-file mode.
+Loop persistence uses PID locks with stale-owner detection, unique temporary snapshots, file and directory fsync, atomic rename, and previous-snapshot recovery.
+Corruption fails visibly when no valid snapshot remains.
 
 ## Interactive dashboard
 
-`/monitors` opens a top-centered, BTW-style overlay in interactive mode, leaving Pi's main chat visible behind it. It reads live snapshots through `LoopStore` and `MonitorManager`; it does not introduce another state owner. The dashboard can pause, resume, or delete loops through the store and trigger system, and can stop running monitors through the manager. Destructive stop and delete actions require confirmation. Enter or Space on a monitor replaces the overview with an isolated output screen; Escape returns to the overview and preserves selection. Output wraps and supports line/page scrolling, Home to the beginning, and End to resume live following. Loop details still toggle inline. Closing the overview returns focus to Pi's main TUI.
+`/monitors` opens a top-centered overlay in interactive mode, leaving Pi's main chat visible behind it.
+It reads live snapshots through `LoopStore` and `JobManager`.
+The dashboard can pause, resume, or delete loops, and stop running monitors.
+Destructive stop and delete actions require confirmation.
+Enter or Space on a monitor replaces the overview with an isolated output screen; Escape returns to the overview and preserves selection.
+Output wraps and supports line and page scrolling, Home to the beginning, and End to resume live following.
+Loop details toggle inline.
+Closing the overview returns focus to Pi's main TUI.
 
 ## Monitors
 
-Monitors run detached process groups, retain a bounded 200-line tool tail, rate-limit output events, and support trustworthy structured progress. `MonitorManager` also owns private temporary full-output logs through `MonitorOutputLog`; raw stdout/stderr buffers are appended in arrival order before decoding, tail filtering, or truncation, preserving blank lines, long lines, and partial output. The dashboard reads UTF-8-safe pages of at most 64 KiB through `readOutput(id, offset?)`; omitting the offset selects the tail. Capture failures are displayed without terminating the command. Logs and descriptors are cleaned up on monitor pruning (15 minutes after termination) or manager shutdown; no durable archive or cross-process recovery is provided. Full capture uses disk space proportional to output. The output screen strips terminal escape sequences and escapes remaining controls rather than interpreting terminal commands. The timeout is based on inactivity; output and progress renew it. Manual stop sends TERM and then KILL after five seconds when needed. Commands can optionally emit JSONL `{"monitorOutcome":{"status":"blocked","message":"..."}}`; the last valid command-reported outcome is stored separately from the monitor's process status and exit code. This report is untrusted and is passed to `MonitorList`, completion events, and the `onDone` wake. Commands without a report remain unchanged.
+Each detached runner receives the original command through an inherited file descriptor and writes its result by atomic rename.
+Only that runner signals its own command group.
+The successor reads the result and requests a stop or progress update through private files.
+The transfer contains no process ID to signal or command to execute.
+Manual stop sends TERM and then KILL after five seconds when needed.
+Output and progress renew the inactivity timeout.
 
-`onDone` creates an ordinary one-shot event loop and registers a direct monitor callback. The callback checks the current extension generation before firing and deletes the completion loop after delivery. A monitor without `onDone` gets a timeout-only alert loop when its inactivity timeout is enabled. Monitor processes are stopped and reaped before session replacement; monitor recovery across Pi process death is not supported.
+`MonitorOutputLog` appends raw stdout and stderr buffers in arrival order before decoding, filtering or truncation.
+`MonitorList` reads a bounded 200-line tail.
+The dashboard reads UTF-8-safe pages of at most 64 KiB through `readOutput(id, offset?)`; omitting the offset selects the tail.
+The output screen strips terminal escape sequences and escapes remaining controls.
+Capture failures appear without terminating the command.
+Full capture uses disk space proportional to output.
+The active owner removes logs on pruning (15 minutes after termination) or normal shutdown.
 
-`onSignal` creates a recurring signal controller scoped to the monitor. Each valid JSONL outcome record updates one latest-state mailbox for that monitor; a newer state replaces a pending one, and consecutive identical `status`/`message` pairs add no notification work. Current monitor mailboxes are delivered as one idle digest where compatible; read-only, dynamic, and ordinary loop notices are never merged into it. Intermediate events remain in monitor output, not as separate wakes. Terminal cleanup unsubscribes and deletes the signal controller and drops queued signal notices. Manual stop also drops queued signal notices without starting a turn; an explicit `MonitorStop` on an already-finished monitor dismisses its pending terminal receipt, including after the monitor record has been pruned. Automatic one-shot retirement still preserves one valid completion receipt. Signal controllers retain ordinary pause/delete and seven-day expiry behavior.
+`onDone` creates a one-shot controller bound to the monitor UUID.
+Without `onDone`, an enabled inactivity timeout creates a timeout-only controller.
+A command may emit JSONL `{"monitorOutcome":{"status":"blocked","message":"Waiting for approval"}}`.
+The last valid report is untrusted and separate from the process status and exit code.
+`MonitorList`, completion events and `onDone` include it.
 
-`herdrPaneId` selects a long-lived child command connected to the Herdr socket API `events.subscribe` with a pane-scoped `pane.agent_status_changed` subscription. It requires `onSignal`, defaults to no inactivity timeout, and automatically creates a terminal wake for connection failures. It uses the same process-group stop/shutdown boundary as shell monitors. No polling, state replay, automatic reconnect, or cross-process monitor recovery is introduced.
+`onSignal` creates a recurring signal controller for the monitor.
+A new state replaces any pending state; consecutive identical `status` and `message` pairs add no notification work.
+Compatible monitor states share one idle digest; read-only, dynamic, and ordinary loop notices stay separate.
+Intermediate events remain in the monitor output.
+Terminal cleanup deletes the signal controller and drops queued signals.
+Calling `MonitorStop` on a finished monitor dismisses its queued terminal receipt, including after pruning.
+Signal controllers retain ordinary pause, delete and expiry behavior.
+
+`herdrPaneId` selects a long-lived command connected to the Herdr socket API `events.subscribe` with a pane-scoped `pane.agent_status_changed` subscription.
+It requires `onSignal`, defaults to no inactivity timeout, and automatically creates a terminal wake for connection failures.
+A handover reuses the same subscription without replaying commands or reconnecting to Herdr.
 
 Events: `monitor:started`, `monitor:output`, `monitor:signal`, `monitor:finished`, `monitor:done`, `monitor:error`, `loop:fire`, and `loops:expired`.
 
 ## Limits
 
-- 25 stored loops per session (hard limit, including active, paused, and monitor wake loops)
+- 25 stored loops per session, including paused and monitor wake loops
 - 25 running monitors
 - seven-day loop lifetime
 - five-minute default monitor inactivity timeout
 
-`LoopCreate.maxFires` is an optional per-loop fire-count limit (integer >= 1), separate from the hard 25-loop capacity. When omitted, there is no fire-count limit; other lifecycle conditions still apply.
+`LoopCreate.maxFires` is an optional per-loop fire-count limit (integer >= 1), separate from the hard 25-loop capacity.
+When omitted, there is no fire-count limit; other lifecycle conditions still apply.
