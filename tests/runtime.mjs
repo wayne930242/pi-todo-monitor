@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -69,7 +70,7 @@ async function make(id = randomUUID(), options = {}) {
   return {
     id, waits, messages, events, hook,
     async tool(name, args = {}) { return (await tools.get(name).execute('test', args, undefined, undefined, ctx)).content[0].text; },
-    changed() { events.emit('todo:changed', { v: 1, sessionId: id }); },
+    changed(tasks) { events.emit('todo:changed', { v: 1, sessionId: id, tasks }); },
     async settle() { options.busy = false; await hook('agent_settled'); await tick(); },
     transfer(op, data = {}) {
       const q = { v: 1, mode: 'handover', from: id, op, ...data };
@@ -219,6 +220,86 @@ test('detached live command completes in limbo after Pi death; one durable adopt
   assert.match(list, /completed.*exit=0/); assert.match(list, /all done/);
   assert.ok(list.includes(wait));
   assert.equal(readFileSync(join(home, 'runs'), 'utf8'), 'x');
+});
+
+for (const mode of ['handover', 'rotate']) test(`${mode} claim before import delivers once, even across a journal recovery`, async t => {
+  const a = await make(undefined, { busy: true }), to = randomUUID(), entries = [];
+  t.after(() => a.shutdown());
+  const token = waitToken(await createJob(a, { onDone: 'one receipt' }), 'monitor');
+  const row = watch(4, token);
+  a.waits.push({ ...row, subject: 'private subject' }, watch(7, `monitor:${randomUUID()}`, 't_unrelateda'),
+    watch(8, `check ${token}`, 't_unrelatedb'), watch(9, token, ''), watch(10, token, 'invalid uid'));
+  const offer = a.transfer('prepare', mode === 'rotate' ? { mode } : { mode, to });
+  assert.equal(offer.ok, true);
+  assert.doesNotMatch(JSON.stringify(offer), /t_abcdefghij|private subject/);
+  const db = new DatabaseSync(join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite'), { readOnly: true });
+  try {
+    const saved = db.prepare('SELECT offer FROM offers WHERE source=?').get(a.id).offer;
+    assert.doesNotMatch(saved, /private subject|t_unrelated|invalid uid/);
+  } finally { db.close(); }
+  const start = mode === 'rotate' ? { reason: 'new', previousSessionFile: file(a.id) } : undefined;
+  if (start) await a.shutdown({ reason: 'new', targetSessionFile: file(to) });
+  const b = await make(to, { start, entries, uncommitted: mode === 'rotate' });
+  t.after(() => b.shutdown());
+  const request = { mode, from: a.id, to, ...(start && { transferId: offer.transferId }) };
+  assert.equal(b.transfer('claim', request).ok, true);
+  await until(() => b.messages.length > 0); // Import is not a prerequisite for onDone.
+  assert.equal(b.transfer('claim', request).transferId, offer.transferId);
+  if (start) entries.push({ type: 'custom_message', ...b.messages[0] }); // crash before acknowledgement
+  const owner = start ? await make(to, { entries }) : b;
+  t.after(() => owner.shutdown());
+  owner.waits.push({ ...row, id: 18 }); owner.changed(); owner.changed(); await owner.settle(); await owner.settle();
+  const delivered = start ? [...b.messages, ...owner.messages] : owner.messages;
+  assert.deepEqual(delivered.map(m => m.details.trigger.source ?? m.details.trigger), ['monitor:done']);
+  assert.deepEqual(delivered[0].details.todoWaits, [row]);
+  assert.match(delivered[0].content, /one receipt[\s\S]*#4.*t_abcdefghij/);
+  assert.equal(a.messages.length, 0);
+  owner.waits.push(watch(19, token, 't_newbinding')); owner.changed(); await owner.settle();
+  assert.deepEqual(owner.messages.at(-1).details.todoWaits, [owner.waits[1]]);
+});
+
+test('a transferred queued completion uses local UIDs, not stale, rebound or cleared source waits', async t => {
+  const a = await make(undefined, { busy: true }), b = await make(undefined, { busy: true });
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  const token = waitToken(await createJob(a, { onDone: 'queued receipt' }), 'monitor');
+  await until(async () => (await a.tool('MonitorList')).includes('[completed]'));
+  const rows = ['a', 'b', 'c', 'd', 'e'].map((suffix, i) => watch(i + 1, token, `t_abcdefghi${suffix}`));
+  a.waits.push(...rows);
+  assert.equal(a.transfer('prepare', { to: b.id }).ok, true);
+  const renumbered = { ...rows[0], id: 70 };
+  b.waits.push(renumbered, { ...rows[1], waitsOn: 'different wait' });
+  b.changed([...b.waits, { uid: rows[2].uid, status: 'completed' }]); // cleared before claim
+  assert.equal(claim(b, a).ok, true);
+  b.waits.push(rows[3]); b.changed(); b.waits.pop(); b.changed(); // cleared before delivery
+  b.events.emit('todo:changed', { v: 1, sessionId: a.id, tasks: [rows[4]] });
+  const newer = await make(b.id, { waits: b.waits }); // no target change event replayed
+  t.after(() => newer.shutdown());
+  await newer.settle(); await newer.settle();
+  assert.equal(newer.messages.length, 1);
+  assert.deepEqual(newer.messages[0].details.todoWaits, [renumbered, rows[4]]);
+});
+
+test('transfer references never create a wait-only wake or survive an abort as a local wait', async t => {
+  for (const abort of [false, true]) {
+    const a = await make(undefined, { busy: true }), b = await make();
+    t.after(async () => { await a.shutdown(); await b.shutdown(); });
+    const token = waitToken(await createJob(a, abort ? { onDone: 'original owner' } : {}), 'monitor');
+    const row = watch(6, token);
+    a.waits.push(row);
+    const { transferId } = a.transfer('prepare', { to: b.id });
+    if (abort) {
+      a.waits.length = 0;
+      assert.equal(a.transfer('abort', { transferId }).ok, true);
+      await until(async () => (await a.tool('MonitorList')).includes('[completed]'));
+      await a.settle(); assert.deepEqual(a.messages.map(m => m.details.todoWaits), [[]]);
+    } else {
+      assert.equal(claim(b, a).ok, true);
+      await until(async () => (await b.tool('MonitorList')).includes('[completed]'));
+      await b.settle(); assert.equal(b.messages.length, 0);
+      b.waits.push(row); b.changed(); await b.settle(); await b.settle();
+      assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[row]]);
+    }
+  }
 });
 
 test('monitor without onDone wakes on a late binding and ignores duplicate changes after restart', async t => {
