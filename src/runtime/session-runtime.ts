@@ -177,10 +177,13 @@ export function registerSessionRuntimeHooks(options: Options) {
         notices.reconcile();
         notices.clear("session_shutdown");
         options.retire();
-        await monitors.shutdown();
         const history = notices.snapshot().history;
-        custody?.save(history.length ? { clean: true, counter: monitors.counter, jobs: [], clocks: {}, debounce: {},
-          notifications: { history, pending: [], signals: [] } } : undefined);
+        await monitors.shutdown(jobs => {
+          if (!custody?.active()) return false;
+          custody.save(jobs.length || history.length ? { clean: true, counter: monitors.counter, jobs, clocks: {}, debounce: {},
+            notifications: { history, pending: [], signals: [] } } : undefined);
+          return true;
+        });
       } else monitors.detach();
     } finally {
       custody?.close();

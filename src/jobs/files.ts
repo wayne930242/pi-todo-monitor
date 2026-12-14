@@ -12,6 +12,8 @@ export interface JobRef {
   timeout: number;
   startedAt: number;
   handled?: boolean;
+  lostAt?: number;
+  outputLines?: number;
   signal?: number;
 }
 export interface JobSnapshot {

@@ -64,7 +64,7 @@ export interface MonitorEntry {
   startedAt: number;
   completedAt?: number;
   exitCode?: number;
-  stopReason?: "manual" | "timeout";
+  stopReason?: "manual" | "timeout" | "lost";
   reportedOutcome?: CommandReportedOutcome;
   outputLines: number;
   outputBuffer: string[];

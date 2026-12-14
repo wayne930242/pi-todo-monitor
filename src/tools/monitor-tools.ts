@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { LOST_RUNNER } from "../jobs/status.ts";
 import { herdrMonitorCommand } from "../runtime/herdr-monitor-command.ts";
 import type { LoopEntry, MonitorEntry, MonitorProgress, Trigger } from "../types.ts";
 import { renderToolCall, renderToolResult, toolArg } from "../ui/tool-renderer.ts";
@@ -172,6 +173,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
         let line = `${icon} #${m.id} [${m.status}] ${m.command.slice(0, 60)} — ${m.outputLines} lines (${ageStr})`;
         if (m.exitCode !== undefined) line += ` exit=${m.exitCode}`;
         if (m.stopReason) line += ` reason=${m.stopReason}`;
+        if (m.stopReason === "lost") line += ` · ${LOST_RUNNER}`;
         if (m.reportedOutcome) line += ` · reported=${m.reportedOutcome.status}${m.reportedOutcome.message ? ` (${m.reportedOutcome.message.replace(/[\r\n\t]/g, " ").slice(0, 100)})` : ""}`;
         if (m.progress) line += ` · ${formatProgress(m.progress)}`;
         const activity = m.status === "running" ? formatActivity(m) : undefined;
@@ -247,6 +249,13 @@ Use MonitorList to find the monitor ID, then stop it with this tool.`,
       const stopped = await manager.stop(params.monitorId);
       updateWidget();
       const current = manager.get(params.monitorId);
+
+      if (current?.stopReason === "lost") {
+        const dismissed = !wasRunning && onMonitorDismiss?.(params.monitorId);
+        return textResult(`Monitor #${params.monitorId}: ${LOST_RUNNER}${dismissed ? " Dismissed its pending wake notifications." : ""}`, {
+          kind: "monitor", action: "stop", tone: "error", summary: `Monitor #${params.monitorId} stop unconfirmed`, expanded: [LOST_RUNNER],
+        });
+      }
 
       // Joining an existing timeout/manual stop promise resolves true even when
       // this call did not start a new stop. If the monitor was already terminal

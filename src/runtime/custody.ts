@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { type JobRef, privateDirectory, root, UUID } from "../jobs/files.ts";
-import { verifyJob } from "../jobs/manager.ts";
+import { readJob } from "../jobs/status.ts";
 import type { LoopStoreData } from "../types.ts";
 import type { NotificationSnapshot } from "./notification-runtime.ts";
 
@@ -164,7 +164,9 @@ export class Custody {
       if (!this.active() || !offer.bundle) return mismatch;
       const reason = this.host.canAccept(offer.bundle);
       if (reason) return refused(reason);
-      for (const job of offer.bundle.jobs) verifyJob(job);
+      // Verify identity even during recovery. If a runner died after prepare,
+      // only the new owner can observe its heartbeat and settle the loss.
+      for (const job of offer.bundle.jobs) readJob(job);
       this.stage(offer.bundle);
       this.put(q.from, transition(offer, "claim", { ...offer, to: q.to, bundle: undefined }));
       return { ok: true, transferId: offer.id };

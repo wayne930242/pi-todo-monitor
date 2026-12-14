@@ -26,7 +26,9 @@ export class TodoWaits {
   }
   remember(event: Omit<Completion, "notified">) {
     const previous = this.history.get(event.waitId);
-    this.history.set(event.waitId, { ...event, notified: previous?.notified ?? [] });
+    // A new loop fire has its own audience, even if the same todo is still
+    // waiting. An identical monitor completion is never a new occurrence.
+    this.history.set(event.waitId, { ...event, notified: event.waitId.startsWith("loop:") ? [] : previous?.notified ?? [] });
   }
   forget(match: (event: Completion) => boolean) {
     for (const item of this.history.values()) if (match(item)) this.history.delete(item.waitId);

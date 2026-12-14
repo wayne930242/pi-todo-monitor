@@ -43,12 +43,16 @@ stateDiagram-v2
 4. The source can check `receipt` with `to` and `transferId` or cancel an unclaimed offer with `abort` and `transferId`.
    A retry of the same operation cannot create a second owner.
    After a claim, the source cannot take the work back, even if the reply arrives late.
+   Reopening that source still leaves its monitor tools disabled.
+   Use the successor or a fresh session for new work.
 
 Keep both session files until adoption is confirmed.
 A missing runner, a pending stop, an unconfirmed Pi message, a nonempty destination or a missing read-only guard can block a transfer.
 Inspect the original job and retry the same transfer after resolving the reported problem.
 Never rerun a command to recover its monitor.
-An ordinary quit, reload or switch without a prepared offer still stops running commands.
+On an ordinary quit, reload or switch without a prepared offer, the owner asks each runner to stop.
+It records which stops remain unconfirmed before removing the other jobs' files.
+If Pi exits during shutdown, reopen the session to check those jobs.
 
 ## Todo waits
 
@@ -103,6 +107,13 @@ The transfer contains no process ID to signal or command to execute.
 Manual stop sends TERM and then KILL after five seconds when needed.
 Output and progress renew the inactivity timeout.
 
+The runner updates its record at least once every ten seconds, even for a quiet command.
+If the record is a minute old, the owner gives the runner another twelve seconds to respond after a possible system sleep.
+If it still gets no update, `MonitorList` shows `error` with `reason=lost` and no exit code.
+The command may still be running.
+Check its effects before deciding whether to retry it.
+A late result cannot reverse that status or send a second wake.
+
 `MonitorOutputLog` appends raw stdout and stderr buffers in arrival order before decoding, filtering or truncation.
 `MonitorList` reads a bounded 200-line tail.
 The dashboard reads UTF-8-safe pages of at most 64 KiB through `readOutput(id, offset?)`; omitting the offset selects the tail.
@@ -112,7 +123,7 @@ Full capture uses disk space proportional to output.
 The active owner removes logs on pruning (15 minutes after termination) or normal shutdown.
 
 `onDone` creates a one-shot controller bound to the monitor UUID.
-Without `onDone`, an enabled inactivity timeout creates a timeout-only controller.
+Without `onDone`, an enabled inactivity timeout still alerts the owner on timeout or loss of the runner.
 A command may emit JSONL `{"monitorOutcome":{"status":"blocked","message":"Waiting for approval"}}`.
 The last valid report is untrusted and separate from the process status and exit code.
 `MonitorList`, completion events and `onDone` include it.

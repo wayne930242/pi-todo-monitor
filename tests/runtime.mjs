@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,8 +25,8 @@ const waitToken = (text, kind) => {
 const file = (id) => join(home, `session_${id}.jsonl`);
 const store = (id) => new LoopStore(resolveLoopStorePath(id));
 const tick = () => new Promise(resolve => setImmediate(resolve));
-async function until(predicate) {
-  for (let i = 0; i < 200; i++) {
+async function until(predicate, attempts = 200) {
+  for (let i = 0; i < attempts; i++) {
     if (await predicate()) return;
     await delay(30);
   }
@@ -81,6 +81,7 @@ async function make(id = randomUUID(), options = {}) {
 }
 const claim = (b, a, transferId) => b.transfer('claim', { from: a.id, to: b.id, transferId });
 const watch = (id, waitsOn, uid = 't_abcdefghij') => ({ uid, id, waitsOn });
+const jobPath = wait => join(home, '.pi', 'loops', 'monitor-v1', wait.slice(8));
 const createLoop = (p, prompt = 'inspect') => p.tool('LoopCreate', { trigger: 'ready', prompt });
 const createJob = (p, options = {}) => p.tool('MonitorCreate', { command: 'printf ready', timeout: 0, ...options });
 const gate = `node -e 'const fs=require("node:fs");fs.appendFileSync("${home}/runs", "x");const t=setInterval(()=>{if(fs.existsSync("${home}/go")){clearInterval(t);console.log("all done")}},25);setTimeout(()=>process.exit(1),9000).unref()'`;
@@ -144,6 +145,18 @@ test('queued loop coalesces waiting UIDs, ignores prose and missing UID, and rou
   assert.equal(a.messages.length, 2);
   assert.match(a.messages[1].content, /#88.*t_abcdefghik/);
   assert.doesNotMatch(a.messages[1].content, /#41/);
+});
+
+test('each actual recurring fire names the waiting todo, but changed events never repeat it', async t => {
+  const a = await make(undefined, { busy: true });
+  t.after(() => a.shutdown());
+  const token = waitToken(await a.tool('LoopCreate', { trigger: 'review', prompt: 'inspect', recurring: true }), 'loop');
+  a.waits.push(watch(24, token));
+  for (const count of [1, 2]) {
+    a.events.emit('review'); await a.settle(); a.changed(); await a.settle();
+    assert.equal(a.messages.length, count);
+    assert.match(a.messages.at(-1).content, /#24.*t_abcdefghij/);
+  }
 });
 
 test('abort restores pending delivery and releases the original owner exactly once', async t => {
@@ -233,6 +246,8 @@ test('a live successor observes the same execution; matching terminal events, on
   await until(async () => (await a.tool('MonitorList')).includes('| listening'));
   const q = a.transfer('prepare', { to: b.id });
   assert.equal(q.ok, true);
+  const lines = [];
+  b.events.on('monitor:output', event => lines.push(event.line));
   b.waits.push(watch(5, wait), watch(6, event, 't_abcdefghik'));
   assert.equal(claim(b, a).ok, true);
   await a.shutdown();
@@ -246,6 +261,7 @@ test('a live successor observes the same execution; matching terminal events, on
   assert.equal(b.messages.length, 1);
   for (const text of ['finish event', 'finish task', '#5', '#6']) assert.ok(b.messages[0].content.includes(text), text);
   assert.equal(readFileSync(sideEffect, 'utf8'), 'x');
+  assert.deepEqual(lines, ['result']);
 });
 
 test('read-only receipt does not lose its guard on transfer, and cannot overwrite another schedule', async t => {
@@ -324,6 +340,103 @@ test('the runner enforces inactivity through handover and only its successor wak
   assert.equal(b.messages.length, 1); assert.equal(a.messages.length, 0);
   assert.match(b.messages[0].content, /stopReason=timeout/);
   assert.match(b.messages[0].content, /#4.*t_abcdefghij/);
+});
+
+test('a stale runner ends as lost, without replay or a second wake on transfer and restart', async t => {
+  const source = await make(undefined, { busy: true });
+  const a = await make(undefined, { busy: true }), b = await make(undefined, { busy: true });
+  t.after(async () => { await source.shutdown(); await a.shutdown(); await b.shutdown(); });
+  const wait = waitToken(await createJob(source, { command: `printf x >> '${home}/once'`, onDone: 'check result' }), 'monitor');
+  const state = join(jobPath(wait), 'state');
+  const offer = source.transfer('prepare', { to: a.id });
+  assert.equal(offer.ok, true);
+  // Reproduce the exact disk state after losing a runner before the final
+  // rename, without killing anything or leaving a process behind.
+  await until(() => JSON.parse(readFileSync(state)).entry.status === 'completed');
+  const terminal = readFileSync(state);
+  const interrupted = JSON.parse(terminal);
+  interrupted.entry.status = 'running';
+  delete interrupted.entry.completedAt; delete interrupted.entry.exitCode;
+  writeFileSync(state, JSON.stringify(interrupted));
+  const old = (Date.now() - 120_000) / 1000;
+  utimesSync(state, old, old);
+  assert.equal(claim(a, source, offer.transferId).ok, true);
+  assert.equal(a.transfer('probe').ok, false);
+  await until(async () => (await a.tool('MonitorList')).includes('reason=lost'), 550);
+  assert.match(await a.tool('MonitorList'), /may still be running/i);
+  assert.equal(a.transfer('probe').ok, true);
+  assert.equal(a.transfer('prepare', { to: b.id }).ok, true);
+  // A late heartbeat or result cannot reverse the owner's decision.
+  writeFileSync(state, terminal);
+  b.waits.push(watch(78, wait));
+  assert.equal(claim(b, a).ok, true);
+  await b.settle(); await b.settle();
+  assert.equal(source.messages.length, 0); assert.equal(a.messages.length, 0);
+  assert.equal(b.messages.length, 1);
+  assert.match(b.messages[0].content, /check result/);
+  assert.match(b.messages[0].content, /may still be running/i);
+  assert.match(b.messages[0].content, /#78.*t_abcdefghij/);
+  const newer = await make(b.id, { waits: b.waits });
+  t.after(() => newer.shutdown());
+  await newer.settle(); assert.equal(newer.messages.length, 0);
+  assert.match(await newer.tool('MonitorList'), /\[error\].*reason=lost/);
+  assert.match(await newer.tool('MonitorStop', { monitorId: '1' }), /may still be running/i);
+  assert.equal(readFileSync(join(home, 'once'), 'utf8'), 'x');
+});
+
+test('recovery skips removed handled files without dropping a pending wake or disabling loops', async t => {
+  const a = await make(undefined, { busy: true });
+  t.after(() => a.shutdown());
+  const wait = waitToken(await createJob(a, { onDone: 'keep this receipt' }), 'monitor');
+  await until(async () => (await a.tool('MonitorList')).includes('[completed]'));
+  rmSync(jobPath(wait), { recursive: true }); // prior version quit between cleanup and checkpoint
+  const b = await make(a.id);
+  t.after(() => b.shutdown());
+  await b.settle(); await b.settle();
+  assert.equal(b.messages.length, 1);
+  assert.match(b.messages[0].content, /keep this receipt/);
+  assert.equal(await b.tool('MonitorList'), 'No monitors.');
+  waitToken(await createLoop(b), 'loop');
+  assert.equal(b.transfer('probe').ok, true);
+});
+
+test('an interrupted shutdown does not remove files still referenced by the active checkpoint', async t => {
+  const a = await make(undefined, { busy: true });
+  const running = waitToken(await createJob(a, { command: `node -e 'process.on("SIGTERM",()=>setTimeout(()=>process.exit(0),400));console.log("armed");setTimeout(()=>{},5000)'` }), 'monitor');
+  const ended = waitToken(await createJob(a), 'monitor');
+  await until(async () => { const list = await a.tool('MonitorList'); return list.includes('| armed') && list.includes('[completed]'); });
+  const quit = a.shutdown();
+  t.after(() => quit);
+  await until(() => existsSync(join(jobPath(running), 'stop')));
+  assert.equal(existsSync(jobPath(ended)), true);
+  const b = await make(a.id, { busy: true });
+  t.after(() => b.shutdown());
+  await quit;
+  assert.equal(existsSync(jobPath(ended)), true);
+  waitToken(await createLoop(b), 'loop');
+  assert.equal(b.transfer('probe').ok, true);
+});
+
+test('one failed stop preserves its identity while checkpointing and cleaning the rest', async t => {
+  const a = await make(undefined, { busy: true });
+  const ended = waitToken(await createJob(a), 'monitor');
+  await until(async () => (await a.tool('MonitorList')).includes('[completed]'));
+  const unconfirmed = waitToken(await createJob(a), 'monitor');
+  const state = join(jobPath(unconfirmed), 'state');
+  const { transferId } = a.transfer('prepare', { to: randomUUID() });
+  await until(() => JSON.parse(readFileSync(state)).entry.status === 'completed');
+  const terminal = readFileSync(state);
+  assert.equal(a.transfer('abort', { transferId }).ok, true);
+  rmSync(state); // runner died, no terminal state visible at shutdown
+  await a.shutdown();
+  assert.equal(existsSync(jobPath(ended)), false);
+  writeFileSync(state, terminal);
+  const b = await make(a.id, { busy: true });
+  t.after(() => b.shutdown());
+  await until(async () => (await b.tool('MonitorList')).includes('[completed]'));
+  const list = await b.tool('MonitorList');
+  assert.ok(list.includes(unconfirmed) && !list.includes(ended));
+  assert.equal(b.transfer('probe').ok, true);
 });
 
 test('ordinary reload still stops the command and cleans up private files', async () => {
