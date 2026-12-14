@@ -6,7 +6,7 @@ import type { CommandReportedOutcome, DynamicLoopState, LoopEntry, MonitorEntry,
 import type { LoopExpiredPayload } from "./loop-events.ts";
 import { acquireReadOnlyWakeGuard, getReadOnlyWakeGuardStatus, releaseReadOnlyWakeGuard } from "./read-only-guard-runtime.ts";
 
-import { type Completion, TodoWaits } from "./todo-waits.ts";
+import { type Completion, type SourceWait, TodoWaits } from "./todo-waits.ts";
 
 const PI_ASK_GUARD_RUN_START_EVENT = "pi-ask:guard:run-start";
 
@@ -40,11 +40,13 @@ export interface NotificationRuntimeOptions {
 export interface NotificationSnapshot {
   pending: PendingNotification[];
   history: Completion[];
+  sourceWaits?: SourceWait[];
   signals: Array<[string, SignalState]>;
 }
 export interface NotificationRuntime {
-  snapshot(): NotificationSnapshot;
+  snapshot(unfinished?: string[], transferFrom?: string): NotificationSnapshot;
   restore(snapshot?: NotificationSnapshot): void;
+  changed(tasks: unknown): void;
   reconcile(): boolean;
   remember(receipt: Omit<Completion, "notified">): void;
   late(): void;
@@ -112,9 +114,20 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
   const waits = new TodoWaits();
   let inFlight: PendingNotification[] = [];
   const queued = () => Object.values(state.notificationsByKey) as PendingNotification[];
-  function snapshot(): NotificationSnapshot {
+  function snapshot(unfinished?: string[], transferFrom?: string): NotificationSnapshot {
     // Start notices are local UI hints and may contain command text.
-    return { pending: [...inFlight, ...queued()].filter(item => item.deliveryGroup !== "monitor-started"), history: waits.snapshot(), signals: [...signalStates] };
+    const pending = [...inFlight, ...queued()].filter(item => item.deliveryGroup !== "monitor-started");
+    const saved: NotificationSnapshot = { pending, history: waits.snapshot(), signals: [...signalStates] };
+    if (unfinished) {
+      const open = new Set(unfinished);
+      for (const item of pending) {
+        if (item.waitOnly || item.deliveryGroup !== "monitor-terminal") continue;
+        for (const id of item.waitIds ?? []) if (id.startsWith("monitor:")) open.add(id);
+      }
+      const refs = waits.checkpoint(pi, open, transferFrom);
+      if (refs.length) saved.sourceWaits = refs;
+    }
+    return saved;
   }
   function reconcile(): boolean {
     if (!inFlight.length) return true;
@@ -134,11 +147,16 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     state.notificationsByKey = {};
     signalStates.clear(); loopEpochs.clear(); cancelledMonitorSignals.clear(); dismissedMonitorTerminals.clear();
     for (const [key, signal] of saved?.signals ?? []) signalStates.set(key, signal);
-    waits.restore(saved?.history ?? []);
+    waits.restore(saved?.history ?? [], session()?.id, saved?.sourceWaits);
+    waits.changed(pi, undefined);
     inFlight = saved?.pending ?? [];
     reconcile();
     for (const item of inFlight) requeue({ ...item, sessionGeneration, sourceEpoch: 0 });
     inFlight = [];
+  }
+  function changed(tasks: unknown) {
+    if (waits.changed(pi, tasks)) checkpoint();
+    late();
   }
   function remember(item: Omit<Completion, "notified">) { waits.remember(item); }
   function late() {
@@ -328,8 +346,9 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     syncRuntimeState({ agentRunning: true });
     try {
       if (!primary.readOnly) pi.events.emit(PI_ASK_GUARD_RUN_START_EVENT, { source: "pi-loop-monitor", key: notifications.map((notification) => notification.key).join("|") });
-      const todoWaits = waits.matches(pi, session()?.id, new Set(notifications.flatMap(item => item.waitIds ?? [])));
-      const annotation = todoWaits.length ? `\nWaiting todos: ${todoWaits.map(w => `#${w.id} (${w.uid}) on ${w.waitsOn}`).join(", ")}.` : "";
+      const terminal = notifications.some(item => !item.waitOnly && item.deliveryGroup === "monitor-terminal");
+      const todoWaits = waits.matches(pi, session()?.id, new Set(notifications.flatMap(item => item.waitIds ?? [])), terminal);
+      const annotation = todoWaits.length ? `\nWaiting todos: ${todoWaits.map(w => `${waits.fromSource(w.uid) ? "source " : ""}#${w.id} (${w.uid}) on ${w.waitsOn}`).join(", ")}.` : "";
       const content = notifications.length === 1 ? primary.message : primary.deliveryGroup === "monitor-state"
         ? formatMonitorDigest(notifications) : notifications.map(item => item.message).join("\n\n");
       const details = notifications.length > 1 ? { ...deliveryDetails(primary), ...digestDetails(notifications) } : deliveryDetails(primary);
@@ -469,5 +488,5 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
   pi.events.on("pi-ask:guard:released", () => {
     void flushPendingNotifications().catch((error) => debug?.("read-only guard release flush failed", error));
   });
-  return { snapshot, restore, reconcile, remember, late, syncRuntimeState, queueOrDeliverNotification, queueOrDeliverLoopExpired, queueOrDeliverMonitorStarted, discardMonitorStarted, discardLoop, discardMonitorSignals, dismissMonitor, flushPendingNotifications, clear };
+  return { snapshot, restore, changed, reconcile, remember, late, syncRuntimeState, queueOrDeliverNotification, queueOrDeliverLoopExpired, queueOrDeliverMonitorStarted, discardMonitorStarted, discardLoop, discardMonitorSignals, dismissMonitor, flushPendingNotifications, clear };
 }

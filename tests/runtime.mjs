@@ -247,12 +247,12 @@ for (const mode of ['handover', 'rotate']) test(`${mode} claim before import del
   assert.equal(b.transfer('claim', request).transferId, offer.transferId);
   if (start) entries.push({ type: 'custom_message', ...b.messages[0] }); // crash before acknowledgement
   const owner = start ? await make(to, { entries }) : b;
-  t.after(() => owner.shutdown());
+  if (start) t.after(() => owner.shutdown());
   owner.waits.push({ ...row, id: 18 }); owner.changed(); owner.changed(); await owner.settle(); await owner.settle();
   const delivered = start ? [...b.messages, ...owner.messages] : owner.messages;
   assert.deepEqual(delivered.map(m => m.details.trigger.source ?? m.details.trigger), ['monitor:done']);
   assert.deepEqual(delivered[0].details.todoWaits, [row]);
-  assert.match(delivered[0].content, /one receipt[\s\S]*#4.*t_abcdefghij/);
+  assert.match(delivered[0].content, /one receipt[\s\S]*source #4.*t_abcdefghij/);
   assert.equal(a.messages.length, 0);
   owner.waits.push(watch(19, token, 't_newbinding')); owner.changed(); await owner.settle();
   assert.deepEqual(owner.messages.at(-1).details.todoWaits, [owner.waits[1]]);

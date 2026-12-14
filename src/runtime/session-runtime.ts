@@ -33,8 +33,10 @@ export function registerSessionRuntimeHooks(options: Options) {
   let closed = false;
   let ready = false;
   const active = () => !closed && (!sessionId || (ready && custody?.active() === true));
-  function work(): Work {
-    return { jobs: monitors.refs(), counter: monitors.counter, notifications: notices.snapshot(),
+  function work(transferFrom?: string): Work {
+    const jobs = monitors.refs();
+    const unfinished = jobs.filter(job => !job.handled).map(job => job.waitId);
+    return { jobs, counter: monitors.counter, notifications: notices.snapshot(unfinished, transferFrom),
       clocks: local!.scheduler.snapshot(), debounce: local!.triggers.snapshot() };
   }
   function checkpoint() {
@@ -93,7 +95,7 @@ export function registerSessionRuntimeHooks(options: Options) {
     };
     custody = new Custody({ id, file: ctx.sessionManager.getSessionFile(), start: event }, {
       active: hasWork,
-      snapshot: () => ({ store: store.snapshot(), ...work() }),
+      snapshot: () => ({ store: store.snapshot(), ...work(id) }),
       unresolved() {
         const issues = monitors.unresolved();
         if (!notices.reconcile()) issues.push("A wake is awaiting its Pi session entry; retry after settlement");
@@ -134,8 +136,8 @@ export function registerSessionRuntimeHooks(options: Options) {
     if (!closed && sessionId && identity?.() === sessionId) custody?.answer(raw, resume);
   });
   pi.events.on("todo:changed", (data: unknown) => {
-    const change = data as { v?: number; sessionId?: string };
-    if (change?.v === 1 && change.sessionId === sessionId && current()) notices.late();
+    const change = data as { v?: number; sessionId?: string; tasks?: unknown };
+    if (change?.v === 1 && change.sessionId === sessionId && current()) notices.changed(change.tasks);
   });
   pi.on("session_start", start);
   pi.on("turn_start", (_event, ctx) => {
