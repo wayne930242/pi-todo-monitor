@@ -26,7 +26,7 @@ export interface Completion {
   notified: string[];
 }
 
-/** Source references can annotate a terminal wake, never authorize one. The
+/** Source references can annotate a real fire, never authorize a wake. The
  * successor's ledger owns each UID as soon as the todo appears there. */
 export class TodoWaits {
   private history = new Map<string, Completion>();
@@ -80,11 +80,11 @@ export class TodoWaits {
   forget(match: (event: Completion) => boolean) {
     for (const item of this.history.values()) if (match(item)) this.history.delete(item.waitId);
   }
-  matches(pi: ExtensionAPI, sessionId: string | undefined, tokens: Set<string>, terminal = false) {
+  matches(pi: ExtensionAPI, sessionId: string | undefined, tokens: Set<string>, fired?: Set<string>) {
     if (!sessionId || sessionId !== this.sessionId || !tokens.size) return [];
     const rows = ledger(pi, sessionId);
     for (const row of rows) this.sources.delete(row.uid);
-    if (terminal) rows.push(...this.sources.values());
+    if (fired?.size) for (const row of this.sources.values()) if (fired.has(row.waitsOn)) rows.push(row);
     const seen = new Set<string>();
     return rows.flatMap(({ uid, id, waitsOn }) => {
       const record = this.history.get(waitsOn);
@@ -93,9 +93,12 @@ export class TodoWaits {
       return [{ waitsOn, uid, id }];
     });
   }
-  acknowledge(rows: Wait[]) {
+  acknowledge(rows: Wait[], pendingFires: Set<string>) {
     for (const row of rows) {
       const item = this.history.get(row.waitsOn);
+      // If the loop fired again before Pi appended this receipt, history
+      // already describes the newer fire. Never mark its audience notified.
+      if (item?.waitId.startsWith("loop:") && pendingFires.has(item.waitId)) continue;
       if (item && !item.notified.includes(row.uid)) item.notified.push(row.uid);
     }
   }

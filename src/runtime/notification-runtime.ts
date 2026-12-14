@@ -75,6 +75,11 @@ function deliveryGroupOf(data: LoopFireEvent): NotificationDeliveryGroup | undef
   if (data.monitorOutcome && data.monitorOutcome.status !== "running") return "monitor-terminal";
   return undefined;
 }
+// A digest can mix a real fire with a late todo notice. Only the fire's own
+// identities may carry source references, even after its controller retires.
+function firedWaitIds(notifications: PendingNotification[]) {
+  return new Set(notifications.flatMap(item => item.waitOnly ? [] : item.waitIds ?? []));
+}
 function isDynamicWake(data: LoopFireEvent): boolean {
   return data.dynamic !== undefined || (typeof data.trigger !== "string" && data.trigger.type === "dynamic");
 }
@@ -119,11 +124,8 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     const pending = [...inFlight, ...queued()].filter(item => item.deliveryGroup !== "monitor-started");
     const saved: NotificationSnapshot = { pending, history: waits.snapshot(), signals: [...signalStates] };
     if (unfinished) {
-      const open = new Set(unfinished);
-      for (const item of pending) {
-        if (item.waitOnly || item.deliveryGroup !== "monitor-terminal") continue;
-        for (const id of item.waitIds ?? []) if (id.startsWith("monitor:")) open.add(id);
-      }
+      const open = firedWaitIds(pending);
+      for (const id of unfinished) open.add(id);
       const refs = waits.checkpoint(pi, open, transferFrom);
       if (refs.length) saved.sourceWaits = refs;
     }
@@ -138,8 +140,8 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
       const details = entry.details as { noticeIds?: string[]; todoWaits?: ReturnType<TodoWaits["matches"]> } | undefined;
       const ids = details?.noticeIds;
       if (!Array.isArray(ids) || !inFlight.some(n => n.noticeId && ids.includes(n.noticeId))) continue;
-      if (Array.isArray(details?.todoWaits)) waits.acknowledge(details.todoWaits);
       inFlight = inFlight.filter(n => !n.noticeId || !ids.includes(n.noticeId));
+      if (Array.isArray(details?.todoWaits)) waits.acknowledge(details.todoWaits, firedWaitIds([...inFlight, ...queued()]));
     }
     return !inFlight.length;
   }
@@ -346,8 +348,8 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     syncRuntimeState({ agentRunning: true });
     try {
       if (!primary.readOnly) pi.events.emit(PI_ASK_GUARD_RUN_START_EVENT, { source: "pi-loop-monitor", key: notifications.map((notification) => notification.key).join("|") });
-      const terminal = notifications.some(item => !item.waitOnly && item.deliveryGroup === "monitor-terminal");
-      const todoWaits = waits.matches(pi, session()?.id, new Set(notifications.flatMap(item => item.waitIds ?? [])), terminal);
+      const tokens = new Set(notifications.flatMap(item => item.waitIds ?? []));
+      const todoWaits = waits.matches(pi, session()?.id, tokens, firedWaitIds(notifications));
       const annotation = todoWaits.length ? `\nWaiting todos: ${todoWaits.map(w => `${waits.fromSource(w.uid) ? "source " : ""}#${w.id} (${w.uid}) on ${w.waitsOn}`).join(", ")}.` : "";
       const content = notifications.length === 1 ? primary.message : primary.deliveryGroup === "monitor-state"
         ? formatMonitorDigest(notifications) : notifications.map(item => item.message).join("\n\n");

@@ -36,6 +36,7 @@ export function registerSessionRuntimeHooks(options: Options) {
   function work(transferFrom?: string): Work {
     const jobs = monitors.refs();
     const unfinished = jobs.filter(job => !job.handled).map(job => job.waitId);
+    for (const loop of local!.store.list()) if (loop.waitId) unfinished.push(loop.waitId);
     return { jobs, counter: monitors.counter, notifications: notices.snapshot(unfinished, transferFrom),
       clocks: local!.scheduler.snapshot(), debounce: local!.triggers.snapshot() };
   }
