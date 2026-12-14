@@ -230,12 +230,13 @@ export class JobManager {
     const results = await Promise.allSettled(jobs.map(async job => {
       if (job.entry.status === "running") await (job.stopping ?? this.requestStop(job, true));
     }));
-    const unconfirmed = jobs.filter((_, i) => results[i].status === "rejected").map(job => job.ref);
+    const confirmed = (i: number) => results[i]?.status === "fulfilled";
+    const unconfirmed = jobs.filter((_, i) => !confirmed(i)).map(job => job.ref);
     // A replacement owner may already be reading these files. Never prune
     // before durably removing the references under the shutdown lease.
     if (!commit(unconfirmed)) return;
     for (const [i, job] of jobs.entries()) {
-      if (results[i].status === "fulfilled") this.cleanup(job);
+      if (confirmed(i)) this.cleanup(job);
       else this.options.problem(`Monitor #${job.ref.id} did not confirm stop. Reopen the session to check it; do not replay the command.`);
     }
   }
