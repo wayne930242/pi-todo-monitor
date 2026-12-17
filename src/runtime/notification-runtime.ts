@@ -418,7 +418,11 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     // Let all synchronous event listeners and the dedicated completion loop
     // contribute before taking a single, idle-safe receipt out of the mailbox.
     flushPromise = Promise.resolve().then(() => {
-      if (!active() || !reconcile()) return;
+      if (!active() || !reconcile() || !queued().length) return;
+      // A coordinator may still be accepting other participants. Leave the durable queue intact until the next settle or heartbeat.
+      const probe = { v: 1, sessionId: session()?.id, defer: false };
+      pi.events.emit("todo-monitor:before-delivery", probe);
+      if (probe.defer || !active()) return;
       syncRuntimeState({ hasPendingMessages: getHasPendingMessages() });
       while (active()) {
         const [effect] = apply({ type: "NOTIFICATION_FLUSH_REQUESTED", at: Date.now(), source: "system", entityType: "notification", payload: { ignorePendingMessages: options?.ignorePendingMessages } }).effects;
