@@ -55,7 +55,7 @@ export default function (pi: ExtensionAPI) {
     void notices.queueOrDeliverLoopExpired(payload).catch((error) => debug("expiry notification failed", error));
   }
   function createScheduler() {
-    return new CronScheduler(store, (entry, origin) => onLoopFire(entry, undefined, origin),
+    return new CronScheduler(store, (entry, origin, dueAt) => onLoopFire(entry, undefined, origin, dueAt),
       (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), current);
   }
   function createTriggers() {
@@ -109,20 +109,21 @@ export default function (pi: ExtensionAPI) {
     debug,
   });
 
-  function emitLoopFire(entry: LoopEntry, monitor?: MonitorEntry) {
+  function emitLoopFire(entry: LoopEntry, monitor?: MonitorEntry, dueAt?: number) {
     const timestamp = Date.now();
     const waitIds = entry.waitId ? [entry.waitId] : [];
     if (monitor?.waitId && monitor.status !== "running" && monitor.stopReason !== "manual") waitIds.push(monitor.waitId);
     if (entry.waitId) notices.remember({ waitId: entry.waitId, loopId: entry.id, at: timestamp, readOnly: entry.readOnly,
       monitorId: monitor?.id, summary: `Loop #${entry.id} already fired. Inspect the waiting todo before continuing.` });
     const event: LoopFireEvent = { loopId: entry.id, waitIds, prompt: entry.prompt, trigger: entry.trigger, timestamp, readOnly: entry.readOnly,
+      ...(dueAt === undefined ? {} : { dueAt }),
       recurring: entry.recurring, persistent: entry.recurring, dynamic: entry.dynamic, fireLimitReached: atMaxFires(entry),
       monitorOutcome: monitor ? { monitorId: monitor.id, status: monitor.status, exitCode: monitor.exitCode,
         stopReason: monitor.stopReason, reportedOutcome: monitor.reportedOutcome, outputLines: monitor.outputLines } : undefined };
     void notices.queueOrDeliverNotification(event).catch(error => debug("loop notification delivery failed", entry.id, error));
     pi.events.emit("loop:fire", structuredClone(event));
   }
-  function onLoopFire(entry: LoopEntry, monitor?: MonitorEntry, origin: LoopFireOrigin = monitor ? "monitor" : "dynamic") {
+  function onLoopFire(entry: LoopEntry, monitor?: MonitorEntry, origin: LoopFireOrigin = monitor ? "monitor" : "dynamic", dueAt?: number) {
     if (!current()) return;
     const live = store.get(entry.id);
     if (live?.status !== "active") { triggers.remove(entry.id); return; }
@@ -145,7 +146,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
     }
-    emitLoopFire(delivered, monitor);
+    emitLoopFire(delivered, monitor, dueAt);
     if (atMaxFires(delivered) && !delivered.readOnly) { triggers.remove(delivered.id); store.delete(delivered.id); widget.update(); }
   }
   const runtime = registerSessionRuntimeHooks({

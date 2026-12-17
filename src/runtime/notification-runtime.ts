@@ -10,7 +10,7 @@ import { type Completion, type SourceWait, TodoWaits } from "./todo-waits.ts";
 
 const PI_ASK_GUARD_RUN_START_EVENT = "pi-ask:guard:run-start";
 
-export interface LoopFireEvent { waitIds?: string[]; loopId: string; prompt: string; trigger: Trigger | string; timestamp: number; readOnly?: boolean; recurring?: boolean; persistent?: boolean; dynamic?: DynamicLoopState; fireLimitReached?: boolean; monitorOutcome?: MonitorOutcome; sessionGeneration?: number }
+export interface LoopFireEvent { waitIds?: string[]; loopId: string; prompt: string; trigger: Trigger | string; timestamp: number; dueAt?: number; readOnly?: boolean; recurring?: boolean; persistent?: boolean; dynamic?: DynamicLoopState; fireLimitReached?: boolean; monitorOutcome?: MonitorOutcome; sessionGeneration?: number }
 export interface PendingNotification extends LoopFireEvent {
   noticeId?: string;
   waitOnly?: boolean;
@@ -182,10 +182,11 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
   function fireMessage(data: LoopFireEvent): string {
     const id = data.loopId || "?";
     const constraint = data.readOnly ? "\n\nREAD-ONLY MODE — use only read tools. Do not write files, execute shell commands, or make destructive changes." : "";
+    const timing = data.dueAt === undefined ? "" : `\nScheduled for: ${new Date(data.dueAt).toISOString()}. Fired at: ${new Date(data.timestamp).toISOString()}.`;
     const terminal = !data.recurring || data.fireLimitReached === true;
     if (data.dynamic || (typeof data.trigger !== "string" && data.trigger.type === "dynamic")) {
       const dynamic = data.dynamic;
-      const lines = [`[pi-loop-monitor] Loop #${id} fired (dynamic).${constraint}`, `Goal: ${dynamic?.goal ?? data.prompt}`, `Iteration: ${dynamic?.iteration ?? 0}`];
+      const lines = [`[pi-loop-monitor] Loop #${id} fired (dynamic).${timing}${constraint}`, `Goal: ${dynamic?.goal ?? data.prompt}`, `Iteration: ${dynamic?.iteration ?? 0}`];
       if (dynamic?.state) lines.push(`State: ${dynamic.state}`);
       if (dynamic?.metrics) lines.push(`Metrics: ${dynamic.metrics}`);
       if (dynamic?.doneCriteria) lines.push(`Done criteria: ${dynamic.doneCriteria}`);
@@ -197,7 +198,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     const lifecycle = terminal
       ? `Loop lifecycle: Loop #${id} is on its terminal wake and cleanup is automatic.`
       : `Loop lifecycle: Loop #${id} remains active. Do not delete or pause it merely because this run found no changes.`;
-    return [`[pi-loop-monitor] Loop #${id} fired (${formatTrigger(data.trigger, "notification")}).${constraint}`, data.prompt, lifecycle].join("\n");
+    return [`[pi-loop-monitor] Loop #${id} fired (${formatTrigger(data.trigger, "notification")}).${timing}${constraint}`, data.prompt, lifecycle].join("\n");
   }
   function formatMonitorState(notification: PendingNotification): string {
     const monitor = notification.monitorId ? getMonitor(notification.monitorId) : undefined;
@@ -316,7 +317,9 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     return notification;
   }
   function deliveryDetails(notification: PendingNotification) {
-    return { loopId: notification.loopId, trigger: notification.trigger, recurring: notification.recurring, persistent: notification.persistent, readOnly: notification.readOnly, dynamic: notification.dynamic, monitorOutcome: notification.monitorOutcome, timestamp: notification.timestamp, deliveryGroup: notification.deliveryGroup, monitorId: notification.monitorId, revision: notification.revision, changedAt: notification.changedAt };
+    return { loopId: notification.loopId, trigger: notification.trigger, recurring: notification.recurring, persistent: notification.persistent, readOnly: notification.readOnly, dynamic: notification.dynamic, monitorOutcome: notification.monitorOutcome, timestamp: notification.timestamp,
+      ...(notification.dueAt === undefined ? {} : { dueAt: notification.dueAt }),
+      deliveryGroup: notification.deliveryGroup, monitorId: notification.monitorId, revision: notification.revision, changedAt: notification.changedAt };
   }
   function digestDetails(notifications: PendingNotification[]) {
     return {

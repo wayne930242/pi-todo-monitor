@@ -171,6 +171,7 @@ test('a wake due during the second handover keeps its original time and fires on
   assert.equal(details.dueAt, dueAt);
   assert.equal(details.timestamp, timestamp);
   assert.ok(content.includes(new Date(dueAt).toISOString()));
+  assert.ok(content.includes(new Date(timestamp).toISOString()));
   assert.deepEqual(store(c.id).list().map(loop => [loop.status, loop.maxFires - (loop.fireCount ?? 0)]),
     [['active', 2], ['paused', 3]]);
 });
@@ -297,6 +298,31 @@ test('abort restores pending delivery and releases the original owner exactly on
   assert.equal(claim(b, a, transferId).ok, false);
   await a.settle(); await a.settle();
   assert.equal(a.messages.length, 1); assert.equal(b.messages.length, 0);
+});
+
+test('only timed dynamic wakes carry a due time, including a queued wake transferred before delivery', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 17, 6) });
+  const a = await make(), b = await make(), fires = [];
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  a.events.on('loop:fire', event => fires.push(event));
+  await a.tool('LoopCreate', { trigger: 'idle', triggerType: 'idle', prompt: 'iterate' });
+  await a.settle();
+  await a.tool('LoopUpdate', { id: '1', status: 'continue' });
+  await a.settle(); await a.settle();
+  assert.deepEqual(fires.map(event => 'dueAt' in event), [false, false]);
+  await a.hook('agent_start');
+  await a.tool('LoopUpdate', { id: '1', status: 'continue', nextInterval: '5m' });
+  const dueAt = Date.now() + 300000;
+  t.mock.timers.setTime(dueAt + 5000);
+  await a.hook('turn_start');
+  const offer = a.transfer('prepare', { to: b.id });
+  t.mock.timers.setTime(dueAt + 10000);
+  assert.equal(claim(b, a, offer.transferId).ok, true);
+  await b.settle(); await b.settle();
+  assert.equal(b.messages.length, 1);
+  assert.equal(b.messages[0].details.timestamp, dueAt + 5000);
+  assert.equal(b.messages[0].details.dueAt, dueAt);
+  assert.ok(b.messages[0].content.includes(new Date(dueAt).toISOString()));
 });
 
 test('rotation needs shutdown target, previous session and transfer id; restores pending dynamic wake once', async t => {

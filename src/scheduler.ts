@@ -18,7 +18,7 @@ export class CronScheduler {
 
   constructor(
     private store: LoopStore,
-    private onFire: (entry: LoopEntry, origin: LoopFireOrigin) => void,
+    private onFire: (entry: LoopEntry, origin: LoopFireOrigin, dueAt?: number) => void,
     private onExpired?: (entry: LoopEntry, disposition: LoopExpiryDisposition) => void,
     private canExpire: () => boolean = () => true,
   ) {}
@@ -156,7 +156,9 @@ export class CronScheduler {
 
       if (filter && !filter(entry)) continue;
 
-      this.onFire(entry, "scheduler");
+      // An idle-only loop uses a timer for polling, not a scheduled deadline.
+      const idleOnly = entry.trigger.type === "dynamic" && entry.dynamic?.nextWakeAt === undefined;
+      this.onFire(entry, "scheduler", idleOnly ? undefined : fireTime);
 
       const fresh = this.store.get(id);
       if (!fresh) {
