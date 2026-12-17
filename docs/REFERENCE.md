@@ -54,9 +54,29 @@ On an ordinary quit, reload or switch without a prepared offer, the owner asks e
 It records which stops remain unconfirmed before removing the other jobs' files.
 If Pi exits during shutdown, reopen the session to check those jobs.
 
+### Coordinating rotation with pi-todo-ledger
+
+On the source, call `prepare` on `todo-monitor:transfer` to freeze monitor delivery before calling `prepare` on `todo-ledger:transfer`.
+If Pi cancels the replacement after ledger preparation, confirm the ledger's `abort` before aborting the monitor transfer and resuming work.
+On the successor, confirm the ledger's `claim` and `receipt` before claiming the monitors.
+The monitor claim can emit the only `monitor:finished` event for a command, and a locked ledger cannot record it.
+
+Before attempting to deliver queued notices, the monitor emits `todo-monitor:before-delivery` on `pi.events` with `{ v: 1, sessionId, defer: false }`.
+If `v` is 1 and `sessionId` matches a session with an unresolved transfer, its coordinator sets `defer = true` on the same object before `emit` returns.
+The monitor keeps the notices queued and checks again on `agent_settled` or the next heartbeat.
+To let a held user message go first, keep deferring until the coordinator has verified the other participants and released that message.
+Without a deferral, the usual delivery checks apply.
+
+Deferral grants no control over the session and does not suspend completion events or scheduled fires.
+It cannot replace the ledger checks above.
+
 ## Todo waits
 
 The create and list tools expose `monitor:<uuid>` and `loop:<uuid>` using lowercase UUIDv4 values.
+`monitor:started` and `monitor:finished` carry the same `monitorId` and `waitId` even when the command finishes in a successor session.
+The ledger needs both fields to match a result across sessions.
+Let commands started under 0.1.0 finish in their original session before upgrading, since their start events omit `waitId`.
+
 Existing loop files receive identities under the loop store lock.
 The monitor reads the active ledger's `todo:waits` reply and rechecks it on `todo:changed` and at delivery.
 Only an exact link with a nonempty todo UID routes a wake.
@@ -72,6 +92,10 @@ Loops can be active or paused and may have an administrative or controller-limit
 An ordinary session restart retires old event and hybrid subscriptions.
 A transfer preserves subscriptions, paused controllers, pending debounce timers and the next scheduled fire.
 Retirement invalidates queued nonterminal wakes for that source, emits `loops:expired`, and queues a hidden expiry notification for idle delivery.
+
+For a scheduled wake, `loop:fire` reports the original deadline in `dueAt` and the actual fire time in `timestamp`, both in milliseconds since the Unix epoch.
+The wake text shows both times even if the schedule or the queued notice changed owners before delivery.
+Event-driven and idle-only wakes omit `dueAt`.
 
 Dynamic loops preserve goal, state, metrics, done criteria, iteration, and optional next wake time.
 Each dynamic wake sets `awaitingUpdate`; `LoopUpdate` clears it or completes or pauses the controller with a compare-and-set guard.

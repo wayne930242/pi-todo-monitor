@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Include the same `waitId` and `monitorId` in `monitor:started` and `monitor:finished` so the ledger can match a command that finishes in a successor session.
+- Preserve the scheduled deadline (`dueAt`) across transfers and show it alongside the actual fire time (`timestamp`) in scheduled wakes.
+- Let a coordinator defer queued wakes through `todo-monitor:before-delivery` v1 while it verifies a transfer.
+  See [rotation with pi-todo-ledger](docs/REFERENCE.md#coordinating-rotation-with-pi-todo-ledger) for the order of claims and cancellations.
+
 ## 0.1.0
 
 - Fork `pi-loop-monitor` 0.2.8 as `pi-todo-monitor` under the original MIT license.
