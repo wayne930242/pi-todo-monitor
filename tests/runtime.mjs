@@ -401,6 +401,12 @@ test('monitor without onDone wakes on a late binding and ignores duplicate chang
 test('a live successor observes the same execution; matching terminal events, onDone and todo share one wake', async t => {
   const a = await make(undefined, { busy: true }), b = await make(undefined, { busy: true });
   t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  const lifecycle = [];
+  for (const owner of [a, b]) {
+    for (const name of ['monitor:started', 'monitor:finished']) {
+      owner.events.on(name, ({ monitorId, waitId }) => lifecycle.push([owner.id, name, monitorId, waitId]));
+    }
+  }
   const sideEffect = join(home, 'live');
   const command = `node -e 'const fs=require("node:fs");fs.appendFileSync("${sideEffect}","x");console.log("listening");setTimeout(()=>console.log("result"),2000)'`;
   const event = waitToken(await a.tool('LoopCreate', { trigger: 'monitor:done', prompt: 'finish event' }), 'loop');
@@ -424,6 +430,10 @@ test('a live successor observes the same execution; matching terminal events, on
   for (const text of ['finish event', 'finish task', '#5', '#6']) assert.ok(b.messages[0].content.includes(text), text);
   assert.equal(readFileSync(sideEffect, 'utf8'), 'x');
   assert.deepEqual(lines, ['result']);
+  assert.deepEqual(lifecycle, [
+    [a.id, 'monitor:started', '1', wait],
+    [b.id, 'monitor:finished', '1', wait],
+  ]);
 });
 
 test('read-only receipt does not lose its guard on transfer, and cannot overwrite another schedule', async t => {
