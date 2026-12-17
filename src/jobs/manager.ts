@@ -90,7 +90,7 @@ export class JobManager {
     spawnOnce(job);
     this.observe();
     const { command, description, timeout, startedAt } = job.entry;
-    try { this.options.pi.events.emit("monitor:started", { monitorId: id, command, description, timeout, timestamp: startedAt }); }
+    try { this.options.pi.events.emit("monitor:started", { monitorId: id, waitId: job.ref.waitId, command, description, timeout, timestamp: startedAt }); }
     catch { this.options.problem(`Monitor #${id} is running but its start notice failed. Do not restart it.`); }
   }
   rollback(id: string) {
@@ -181,7 +181,7 @@ export class JobManager {
         this.options.checkpoint();
       }
     } else {
-      emit("monitor:finished", { status: entry.status, reason: entry.stopReason });
+      emit("monitor:finished", { waitId: ref.waitId, status: entry.status, reason: entry.stopReason });
       if (entry.stopReason !== "manual") emit(entry.status === "completed" ? "monitor:done" : "monitor:error",
         entry.stopReason === "timeout" ? { error: `No monitor activity for ${entry.timeout}ms` } :
           entry.stopReason === "lost" ? { error: LOST_RUNNER } : {});
