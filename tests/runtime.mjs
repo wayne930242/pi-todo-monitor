@@ -284,6 +284,27 @@ test('a queued wait-only notice cannot borrow source references from a live loop
   assert.deepEqual(b.messages.map(m => m.details.todoWaits), [[local], [local, row]]);
 });
 
+test('a coordinator can hold delivery after claim without losing the pending notice', async t => {
+  const a = await make(undefined, { busy: true }), b = await make();
+  t.after(async () => { await a.shutdown(); await b.shutdown(); });
+  await createLoop(a, 'held wake');
+  a.events.emit('ready');
+  const { transferId } = a.transfer('prepare', { to: b.id });
+  const probes = [];
+  const off = b.events.on('todo-monitor:before-delivery', q => {
+    probes.push([q.v, q.sessionId]);
+    q.defer = true;
+  });
+  assert.equal(claim(b, a, transferId).ok, true);
+  await tick(); await b.settle();
+  assert.equal(b.messages.length, 0, 'claim must not start a turn while the owner is fenced');
+  assert.ok(probes.length > 0 && probes.every(([v, id]) => v === 1 && id === b.id));
+  off();
+  await b.settle(); await b.settle();
+  assert.equal(b.messages.length, 1);
+  assert.match(b.messages[0].content, /held wake/);
+});
+
 test('abort restores pending delivery and releases the original owner exactly once', async t => {
   const a = await make(undefined, { busy: true }), b = await make();
   t.after(async () => { await a.shutdown(); await b.shutdown(); });
