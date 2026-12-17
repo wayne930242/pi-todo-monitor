@@ -131,8 +131,48 @@ test('legacy and new loop wait ids survive reload and paused schedule handover; 
   assert.match(list, /#1 \[paused\]/);
   assert.ok(list.includes(old) && list.includes(token));
   assert.equal(store(b.id).list().length, 2);
+  const fires = [];
+  b.events.on('loop:fire', event => fires.push(event));
   a.events.emit('ready'); b.events.emit('ready'); await tick();
   assert.equal(a.messages.length, 0); assert.equal(b.messages.length, 1);
+  assert.equal('dueAt' in fires[0], false);
+  assert.equal('dueAt' in b.messages[0].details, false);
+});
+
+test('a wake due during the second handover keeps its original time and fires once after claim', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 17, 6) });
+  const a = await make(), b = await make(), c = await make();
+  const owners = [a, b, c], fires = [];
+  t.after(async () => { for (const owner of owners) await owner.shutdown(); });
+  for (const owner of owners) owner.events.on('loop:fire', event => fires.push([owner.id, event]));
+  for (const prompt of ['active', 'paused']) {
+    await a.tool('LoopCreate', { trigger: '5m', prompt, recurring: true, maxFires: 3 });
+  }
+  await a.tool('LoopDelete', { id: '2', action: 'pause' });
+  const first = a.transfer('prepare', { to: b.id });
+  const dueAt = JSON.parse(savedOffer(a.id)).bundle.clocks['1'];
+  assert.ok(dueAt > Date.now());
+  t.mock.timers.setTime(dueAt - 1000);
+  assert.equal(claim(b, a, first.transferId).ok, true);
+  await tick();
+  const second = b.transfer('prepare', { to: c.id });
+  assert.deepEqual(JSON.parse(savedOffer(b.id)).bundle.clocks, { 1: dueAt });
+  const timestamp = dueAt + 42000;
+  t.mock.timers.setTime(timestamp);
+  for (const owner of owners) await owner.hook('turn_start');
+  assert.equal(fires.length, 0);
+  assert.equal(claim(c, b, second.transferId).ok, true);
+  await tick();
+  assert.equal(claim(c, b, second.transferId).ok, true);
+  for (const owner of owners) await owner.settle();
+  assert.deepEqual(fires.map(([id, event]) => [id, event.dueAt, event.timestamp]), [[c.id, dueAt, timestamp]]);
+  assert.deepEqual(owners.map(owner => owner.messages.length), [0, 0, 1]);
+  const { details, content } = c.messages[0];
+  assert.equal(details.dueAt, dueAt);
+  assert.equal(details.timestamp, timestamp);
+  assert.ok(content.includes(new Date(dueAt).toISOString()));
+  assert.deepEqual(store(c.id).list().map(loop => [loop.status, loop.maxFires - (loop.fireCount ?? 0)]),
+    [['active', 2], ['paused', 3]]);
 });
 
 test('queued loop coalesces waiting UIDs, ignores prose and missing UID, and routes a late wait once', async t => {
