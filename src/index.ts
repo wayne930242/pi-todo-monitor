@@ -169,14 +169,9 @@ export default function (pi: ExtensionAPI) {
     },
     expire: (entry, disposition, reason) => emitExpired(entry, disposition, "session_recovery", reason),
   });
-  pi.events.on("monitor:started", (event: unknown) => {
-    const data = event as { monitorId?: string; command?: string; description?: string; timestamp?: number };
-    if (current() && data.monitorId && data.command) void notices.queueOrDeliverMonitorStarted({ monitorId: data.monitorId, command: data.command, description: data.description, timestamp: data.timestamp ?? Date.now() });
-  });
   pi.events.on("monitor:finished", (event: unknown) => {
     const id = (event as { monitorId?: string }).monitorId;
     if (!id || !current()) return;
-    notices.discardMonitorStarted(id);
     notices.discardMonitorSignals(id);
   });
   pi.events.on("monitor:signal", (event: unknown) => {

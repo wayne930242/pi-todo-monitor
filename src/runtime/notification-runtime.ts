@@ -22,7 +22,6 @@ export interface PendingNotification extends LoopFireEvent {
   sourceEpoch?: number;
   changedAt?: number;
 }
-export interface MonitorStartedEvent { monitorId: string; command: string; description?: string; timestamp: number; sessionGeneration?: number }
 export interface NotificationRuntimeOptions {
   pi: ExtensionAPI;
   active: () => boolean;
@@ -53,8 +52,6 @@ export interface NotificationRuntime {
   syncRuntimeState(options?: { agentRunning?: boolean; hasPendingMessages?: boolean }): void;
   queueOrDeliverNotification(data: LoopFireEvent): Promise<void>;
   queueOrDeliverLoopExpired(data: LoopExpiredPayload & { sessionGeneration?: number }): Promise<void>;
-  queueOrDeliverMonitorStarted(data: MonitorStartedEvent): Promise<void>;
-  discardMonitorStarted(monitorId: string): void;
   discardLoop(loopId: string): void;
   discardMonitorSignals(monitorId: string): void;
   dismissMonitor(monitorId: string): boolean;
@@ -120,8 +117,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
   let inFlight: PendingNotification[] = [];
   const queued = () => Object.values(state.notificationsByKey) as PendingNotification[];
   function snapshot(unfinished?: string[], transferFrom?: string): NotificationSnapshot {
-    // Start notices are local UI hints and may contain command text.
-    const pending = [...inFlight, ...queued()].filter(item => item.deliveryGroup !== "monitor-started");
+    const pending = [...inFlight, ...queued()];
     const saved: NotificationSnapshot = { pending, history: waits.snapshot(), signals: [...signalStates] };
     if (unfinished) {
       const open = firedWaitIds(pending);
@@ -279,7 +275,6 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     const stale = data.reason === "resume_event_stale";
     return { sessionGeneration: data.sessionGeneration ?? sessionGeneration, loopId: data.loopId, prompt: data.prompt, trigger: data.trigger, timestamp: data.expiredAt, recurring: data.recurring, sourceEpoch: loopEpoch(data.loopId), deliveryGroup: "loop-expiry", key: `loop:${data.loopId}:expired:${data.expiresAt}`, message: [stale ? `[pi-loop-monitor] Loop #${data.loopId} retired during session recovery.` : `[pi-loop-monitor] Loop #${data.loopId} expired.`, data.prompt, stale ? "Event and hybrid subscriptions do not resume across sessions." : `Expiry boundary: ${new Date(data.expiresAt).toISOString()}`, "Recreate it explicitly if it is still required."].join("\n") };
   }
-  function monitorStarted(data: MonitorStartedEvent): PendingNotification { const label = data.description ?? data.command.slice(0, 80); return { sessionGeneration: data.sessionGeneration ?? sessionGeneration, loopId: `monitor:${data.monitorId}`, prompt: label, trigger: { type: "event", source: "monitor:started" }, timestamp: data.timestamp, deliveryGroup: "monitor-started", key: `monitor:${data.monitorId}:started`, message: `[pi-loop-monitor] Monitor #${data.monitorId} started: ${label}\nUse MonitorList to inspect its status or buffered output.` }; }
   function sourceCurrent(notification: PendingNotification): boolean {
     if ((notification.sessionGeneration ?? sessionGeneration) !== sessionGeneration) return false;
     if (loopEpoch(notification.loopId) !== (notification.sourceEpoch ?? 0)) return false;
@@ -298,7 +293,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
       // reject it if the monitor somehow became live again under the same ID.
       return notification.monitorId ? getMonitor(notification.monitorId)?.status !== "running" : true;
     }
-    if (notification.deliveryGroup === "monitor-started" || notification.deliveryGroup === "loop-expiry") return true;
+    if (notification.deliveryGroup === "loop-expiry") return true;
     // Ordinary one-shot and maxFires wakes are legitimate terminal receipts
     // after their controller retires. Recurring nonterminal wakes must still
     // have a live source, so automatic expiry cannot deliver stale text.
@@ -360,7 +355,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
       const noticeIds = notifications.map(item => item.noticeId);
       if (!active()) throw new Error("Stale monitor owner");
       pi.sendMessage({ customType: "pi-loop-monitor", content: content + annotation, display: false, details: { ...details, noticeIds, todoWaits } }, { deliverAs: "steer", triggerTurn: true });
-      inFlight = notifications.filter(item => item.deliveryGroup !== "monitor-started");
+      inFlight = notifications;
       reconcile();
     } catch (error) {
       if (guardOwnerId && guardAcquisitionToken) releaseReadOnlyWakeGuard(pi, guardOwnerId, guardAcquisitionToken);
@@ -445,15 +440,12 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     if (data.sessionGeneration !== undefined && data.sessionGeneration !== sessionGeneration) { debug?.("dropping stale loop wake"); return; }
     const deliveryGroup = deliveryGroupOf(data);
     const monitorId = data.monitorOutcome?.monitorId;
-    if (monitorId && deliveryGroup === "monitor-state") discardMonitorStarted(monitorId);
     if (monitorId && deliveryGroup === "monitor-terminal") discardMonitorSignals(monitorId);
     const notification = pending(data);
     if (!notification) return;
     await enqueue(notification);
   }
   async function queueOrDeliverLoopExpired(data: LoopExpiredPayload & { sessionGeneration?: number }) { if (data.sessionGeneration !== undefined && data.sessionGeneration !== sessionGeneration) return; await enqueue(expired(data)); }
-  async function queueOrDeliverMonitorStarted(data: MonitorStartedEvent) { if (data.sessionGeneration !== undefined && data.sessionGeneration !== sessionGeneration) return; await enqueue(monitorStarted(data), "monitor"); }
-  function discardMonitorStarted(monitorId: string) { apply({ type: "NOTIFICATION_DROPPED", at: Date.now(), source: "monitor", entityType: "notification", entityId: `monitor:${monitorId}:started`, payload: { key: `monitor:${monitorId}:started`, reason: "superseded" } }); }
   function discardLoop(loopId: string) {
     waits.forget(item => item.loopId === loopId);
     loopEpochs.set(loopId, loopEpoch(loopId) + 1);
@@ -497,5 +489,5 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
   pi.events.on("pi-ask:guard:released", () => {
     void flushPendingNotifications().catch((error) => debug?.("read-only guard release flush failed", error));
   });
-  return { snapshot, restore, changed, reconcile, remember, late, syncRuntimeState, queueOrDeliverNotification, queueOrDeliverLoopExpired, queueOrDeliverMonitorStarted, discardMonitorStarted, discardLoop, discardMonitorSignals, dismissMonitor, flushPendingNotifications, clear };
+  return { snapshot, restore, changed, reconcile, remember, late, syncRuntimeState, queueOrDeliverNotification, queueOrDeliverLoopExpired, discardLoop, discardMonitorSignals, dismissMonitor, flushPendingNotifications, clear };
 }

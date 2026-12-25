@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Starting a command with `MonitorCreate` no longer wakes the agent once more after its turn: the tool already answered with the monitor.
+  The `monitor:started` event stays as it was.
+
 ## 0.2.0
 
 - Include the same `waitId` and `monitorId` in `monitor:started` and `monitor:finished` so the ledger can match a command that finishes in a successor session.

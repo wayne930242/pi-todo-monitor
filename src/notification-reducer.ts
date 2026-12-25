@@ -2,7 +2,7 @@ import type { DynamicLoopState, MonitorOutcome } from "./types.ts";
 
 type ReducerSource = "tool" | "command" | "scheduler" | "eventbus" | "monitor" | "session" | "coordinator" | "system";
 
-export type NotificationDeliveryGroup = "monitor-state" | "monitor-terminal" | "monitor-started" | "loop-expiry";
+export type NotificationDeliveryGroup = "monitor-state" | "monitor-terminal" | "loop-expiry";
 
 export interface ReducerNotification {
   key: string;

@@ -739,3 +739,12 @@ test('manual stop and queued completion dismissal suppress later notifications',
   await a.settle(); await a.settle();
   assert.equal(a.messages.length, 0);
 });
+
+test('starting a command wakes nobody: the tool already answered', async t => {
+  const a = await make(undefined, { busy: true });
+  t.after(() => a.shutdown());
+  const output = await createJob(a, { command: gate });
+  assert.match(output, /^Monitor #1 started/);
+  await a.settle();
+  assert.deepEqual(a.messages, []);
+});
