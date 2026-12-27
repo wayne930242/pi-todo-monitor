@@ -463,8 +463,9 @@ export function registerLoopTools(options: LoopToolsOptions): void {
         }));
       }
 
-      getTriggerSystem().remove(id);
+      // The store comes first: refused by a busy database, the loop stays armed.
       const deleted = getStore().delete(id);
+      getTriggerSystem().remove(id);
       updateWidget();
       if (deleted) {
         onLoopStopped?.(id);

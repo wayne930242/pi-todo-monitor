@@ -164,8 +164,8 @@ export function registerLoopCommand(options: LoopCommandOptions): void {
         const action = await ui.select(detail, actions);
 
         if (action === "x Delete") {
-          getTriggerSystem().remove(entry.id);
           getStore().delete(entry.id);
+          getTriggerSystem().remove(entry.id);
           updateWidget();
           onLoopStopped?.(entry.id);
           ui.notify(`Loop #${entry.id} deleted`, "info");

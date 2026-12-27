@@ -44,7 +44,7 @@ function hold(sql = 'BEGIN EXCLUSIVE') {
 /** Give the database back before the sessions close, whatever the test did. */
 function closing(t, ...sessions) {
   t.after(async () => {
-    failing = undefined;
+    failing = afterRead = undefined;
     for (const release of held) release();
     for (const session of sessions) await session.shutdown();
   });
@@ -202,6 +202,17 @@ test('tools and transfers fail with a plain sentence and never start a command t
   await until(() => existsSync(runs));
   await delay(400);
   assert.equal(readFileSync(runs, 'utf8'), 'x');
+});
+
+test('a loop whose deletion was refused still fires', async t => {
+  const a = await make();
+  closing(t, a);
+  await createLoop(a, 'still armed');
+  const release = hold();
+  await assert.rejects(a.tool('LoopDelete', { id: '1' }), PLAIN);
+  release();
+  a.events.emit('ready');
+  await exactly(a, 1);
 });
 
 test('an event caught by the lock is part of the next transfer', async t => {
