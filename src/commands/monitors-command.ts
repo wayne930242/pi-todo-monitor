@@ -12,8 +12,8 @@ interface TriggerSystemLike {
 
 export interface MonitorsCommandOptions {
   pi: ExtensionAPI;
-  getStore: () => LoopStore;
-  getMonitorManager: () => JobManager;
+  getStore: (asked?: boolean) => LoopStore;
+  getMonitorManager: (asked?: boolean) => JobManager;
   getTriggerSystem: () => TriggerSystemLike;
   updateWidget: () => void;
   onDynamicLoopActivated?: (entry: LoopEntry) => void;
@@ -60,9 +60,9 @@ export function registerMonitorsCommand(options: MonitorsCommandOptions): void {
           commandClose = closeCurrent;
           closeActiveDashboard = closeCurrent;
           return new MonitorsDashboard(tui, theme, keybindings, {
-            listLoops: () => getStore().list(),
-            listMonitors: () => getMonitorManager().list(),
-            readMonitorOutput: (id, offset) => getMonitorManager().readOutput(id, offset),
+            listLoops: () => getStore(false).list(),
+            listMonitors: () => getMonitorManager(false).list(),
+            readMonitorOutput: (id, offset) => getMonitorManager(false).readOutput(id, offset),
             pauseLoop: (id) => {
               const entry = getStore().get(id);
               if (entry?.status !== "active") return false;

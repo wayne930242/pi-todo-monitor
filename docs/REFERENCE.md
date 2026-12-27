@@ -15,6 +15,15 @@ Only the current session runtime can change its work or send a wake.
 A replacement runtime for the same session supersedes the old runtime.
 Use one local filesystem and one Pi writer per session file.
 
+All sessions of a user share the custody database, `custody.sqlite`, in write-ahead log mode.
+When the database is busy or fails, the session cannot tell whether it still owns its work, so it sends nothing and uses up no loop.
+Timers and event handlers wait at most 100 ms per statement, then retry after 250 ms, doubling to every five seconds.
+Events that arrive meanwhile are kept in memory and replayed in order.
+Tools, commands, transfer requests and session start or end wait up to three seconds per statement.
+After about a minute the session shows one error message.
+If the database does not answer when a session ends, its commands keep running and the next start of that session picks them up.
+Events still held only in memory at that point are lost.
+
 ## Transfer and recovery
 
 A coordinating extension emits `pi.events.emit("todo-monitor:transfer", q)` with `{ v: 1, op, mode, from, to?, transferId? }`.

@@ -20,7 +20,9 @@ export class CronScheduler {
     private store: LoopStore,
     private onFire: (entry: LoopEntry, origin: LoopFireOrigin, dueAt?: number) => void,
     private onExpired?: (entry: LoopEntry, disposition: LoopExpiryDisposition) => void,
-    private canExpire: () => boolean = () => true,
+    private active: () => boolean = () => true,
+    /** Also proves that the wake can be saved; asked only when one is due. */
+    private mayFire: () => boolean = active,
   ) {}
 
   snapshot() { return Object.fromEntries(this.fireTimes); }
@@ -83,7 +85,7 @@ export class CronScheduler {
   }
 
   private retireExpired(entry: LoopEntry, now = Date.now()): boolean {
-    if (!this.canExpire()) return false;
+    if (!this.mayFire()) return false;
     const record = this.store.expireEntry(entry.id, now);
     if (!record) {
       const current = this.store.get(entry.id);
@@ -121,7 +123,7 @@ export class CronScheduler {
   }
 
   pump(now: number, filter?: (entry: LoopEntry) => boolean): void {
-    if (!this.canExpire()) return;
+    if (!this.active()) return;
     for (const [id, expiryTime] of this.expiryTimes) {
       if (now < expiryTime) continue;
       const entry = this.store.get(id);
@@ -155,6 +157,8 @@ export class CronScheduler {
       if (entry.trigger.type === "dynamic" && entry.dynamic?.awaitingUpdate) continue;
 
       if (filter && !filter(entry)) continue;
+      // A one-shot is removed below: only after proof that it is ours to fire.
+      if (!this.mayFire()) return;
 
       // An idle-only loop uses a timer for polling, not a scheduled deadline.
       const idleOnly = entry.trigger.type === "dynamic" && entry.dynamic?.nextWakeAt === undefined;

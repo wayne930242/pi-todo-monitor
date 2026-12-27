@@ -61,9 +61,31 @@ interface Host {
   freeze(): void;
   install(bundle: Bundle): void;
 }
+/** SQLite could not answer, for whatever reason: ownership is not known now.
+ * It is never read as "not ours", and never as "ours". */
+export class CustodyUnavailable extends Error {
+  constructor(cause?: unknown) {
+    super("The monitor database is busy or cannot be used right now. Nothing was started or changed; try again in a moment.", { cause });
+    this.name = "CustodyUnavailable";
+  }
+}
+// Pi cannot draw or read keys during the wait, so only a caller that asked
+// for an answer waits long. A tick gives up and comes back.
+const TICK_WAIT_MS = 100;
+const ASKED_WAIT_MS = 3000;
+
 const refused = (...unresolved: string[]): Reply => ({ ok: false, unresolved });
 export function validSession(id: unknown): id is string {
   return typeof id === "string" && id.length <= 224 && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(id);
+}
+
+/** Reply for a request to this session that the database cannot decide now. */
+export function refuseBusy(raw: unknown, id: string) {
+  const q = raw as Request;
+  if (addressed(q, id)) q.out = refused(new CustodyUnavailable().message);
+}
+function addressed(q: Request, id: string) {
+  return q?.v === 1 && q.out === undefined && (q.op === "claim" ? q.to : q.from) === id;
 }
 
 /** SQLite serializes claim vs abort and fences callbacks from displaced Pi
@@ -75,8 +97,11 @@ export class Custody {
   private closed = false;
   private frozen = true;
   private changing = false;
+  /** The installed bundle is active, but its intent is not cleared yet. */
+  uncleared = false;
+  private waits?: number;
   private readonly host: Host;
-  constructor(local: Local, host: Host) {
+  constructor(local: Local, host: Host, asked: boolean) {
     this.local = local;
     this.host = host;
     if (!validSession(local.id)) throw new Error("Invalid Pi session identity");
@@ -84,14 +109,48 @@ export class Custody {
     const path = join(root, "custody.sqlite");
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Invalid monitor custody file");
-    this.db = new DatabaseSync(path);
-    chmodSync(path, 0o600);
-    this.db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;
-      CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, file TEXT, lease TEXT, work TEXT, installing TEXT);
-      CREATE TABLE IF NOT EXISTS offers (source TEXT PRIMARY KEY, offer TEXT NOT NULL);`);
-    const result = this.db.prepare(`INSERT INTO owners(id, file, lease) VALUES (?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET lease=excluded.lease WHERE file IS excluded.file`).run(local.id, local.file ?? null, this.lease);
-    if (!result.changes) { this.close(); throw new Error("Session identity belongs to another Pi file"); }
+    try { this.db = new DatabaseSync(path); } catch (error) { throw new CustodyUnavailable(error); }
+    try {
+      chmodSync(path, 0o600);
+      this.useWal(path);
+      const result = this.sql(asked, () => {
+        this.db.exec(`PRAGMA synchronous=FULL;
+          CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, file TEXT, lease TEXT, work TEXT, installing TEXT);
+          CREATE TABLE IF NOT EXISTS offers (source TEXT PRIMARY KEY, offer TEXT NOT NULL);`);
+        return this.db.prepare(`INSERT INTO owners(id, file, lease) VALUES (?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET lease=excluded.lease WHERE file IS excluded.file`).run(local.id, local.file ?? null, this.lease);
+      });
+      if (!result.changes) throw new Error("Session identity belongs to another Pi file");
+    } catch (error) { this.close(); throw error; }
+  }
+
+  /** Readers and a writer do not block each other in WAL. The mode belongs to
+   * the file, so runtimes already connected follow. A busy file keeps its old
+   * journal, which is correct too; the next start tries again. */
+  private useWal(path: string) {
+    try {
+      this.sql(false, () => this.db.prepare("PRAGMA journal_mode=WAL").get());
+    } catch (error) { if (!(error instanceof CustodyUnavailable)) throw error; }
+    for (const suffix of ["-wal", "-shm"]) {
+      try { chmodSync(path + suffix, 0o600); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+  }
+  /** Every statement outside a transfer runs here and fails as "not known". */
+  private sql<T>(asked: boolean, fn: () => T): T {
+    try {
+      this.patience(asked);
+      return fn();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ERR_SQLITE_ERROR") throw new CustodyUnavailable(error);
+      throw error;
+    }
+  }
+  private patience(asked: boolean) {
+    const ms = asked ? ASKED_WAIT_MS : TICK_WAIT_MS;
+    if (this.waits === ms) return;
+    this.db.exec(`PRAGMA busy_timeout=${ms}`);
+    this.waits = ms;
   }
 
   private offer(source = this.local.id): Offer | undefined {
@@ -107,7 +166,7 @@ export class Custody {
   private current() {
     return !this.closed && !!this.db.prepare("SELECT 1 FROM owners WHERE id=? AND lease=?").get(this.local.id, this.lease);
   }
-  active() { return !this.frozen && this.current(); }
+  active(asked = false) { return !this.frozen && this.sql(asked, () => this.current()); }
   private atomic<T>(fn: () => T) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -115,29 +174,39 @@ export class Custody {
       const result = fn();
       this.db.exec("COMMIT");
       return result;
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
-  save(work?: Work) {
-    if (this.frozen || this.closed) return;
-    const result = this.db.prepare("UPDATE owners SET work=? WHERE id=? AND lease=?").run(work ? JSON.stringify(work) : null, this.local.id, this.lease);
-    if (!result.changes) throw new Error("Stale monitor runtime");
+  /** False when another runtime owns the session; the write then did nothing. */
+  save(work: Work | undefined, asked: boolean): boolean {
+    if (this.frozen || this.closed) return false;
+    const { changes } = this.sql(asked, () => this.db.prepare("UPDATE owners SET work=?, installing=CASE WHEN ? THEN NULL ELSE installing END WHERE id=? AND lease=?")
+      .run(work ? JSON.stringify(work) : null, this.uncleared ? 1 : 0, this.local.id, this.lease));
+    if (changes) this.uncleared = false;
+    return !!changes;
   }
   /** A crash between committing the claim and installing the loop file leaves
    * the same immutable intent here. Never consume it twice after activation. */
-  start(resume: (work?: Work) => void) {
-    const offer = this.offer();
+  start(resume: (work?: Work) => void, asked: boolean) {
+    const offer = this.sql(asked, () => this.offer());
     if (offer && offer.phase !== "aborted") { this.host.freeze(); return; }
-    const row = this.db.prepare("SELECT installing, work FROM owners WHERE id=? AND lease=?").get(this.local.id, this.lease);
+    const row = this.sql(asked, () => this.db.prepare("SELECT installing, work FROM owners WHERE id=? AND lease=?").get(this.local.id, this.lease));
     if (!row) throw new Error("Stale monitor runtime");
     if (row.installing) this.host.install(JSON.parse(String(row.installing)) as Bundle);
     this.frozen = false;
     try {
       resume(row.work ? JSON.parse(String(row.work)) as Work : undefined);
       if (row.installing) {
-        const result = this.db.prepare("UPDATE owners SET installing=NULL WHERE id=? AND lease=?").run(this.local.id, this.lease);
+        this.uncleared = true;
+        const result = this.sql(asked, () => this.db.prepare("UPDATE owners SET installing=NULL WHERE id=? AND lease=?").run(this.local.id, this.lease));
         if (!result.changes) throw new Error("Stale monitor runtime");
+        this.uncleared = false;
       }
     } catch (error) {
+      // The bundle is installed and active. The next save clears its intent.
+      if (this.uncleared && error instanceof CustodyUnavailable) return;
       this.frozen = true;
       throw error;
     }
@@ -161,7 +230,7 @@ export class Custody {
       if (!offer && !q.transferId && q.mode === "handover") return { ok: true };
       if (!offer || !pending || !this.addressMatches(q, offer)) return mismatch;
       if (offer.phase === "claimed") return { ok: true, transferId: offer.id };
-      if (!this.active() || !offer.bundle) return mismatch;
+      if (!this.active(true) || !offer.bundle) return mismatch;
       const reason = this.host.canAccept(offer.bundle);
       if (reason) return refused(reason);
       // Verify identity even during recovery. If a runner died after prepare,
@@ -189,7 +258,7 @@ export class Custody {
       if (q.mode !== offer.mode || (q.op === "prepare" && q.to !== offer.to)) return mismatch;
       return { ok: true, active: true, transferId: offer.id };
     }
-    if (!this.active()) return refused("Monitor recovery is incomplete; reopen the session");
+    if (!this.active(true)) return refused("Monitor recovery is incomplete; reopen the session");
     const issues = this.host.unresolved();
     if (issues.length) return refused(...issues);
     if (q.op === "probe" || !this.host.active()) return { ok: true, active: this.host.active() };
@@ -201,8 +270,13 @@ export class Custody {
   }
   answer(raw: unknown, resume: (work?: Work) => void) {
     const q = raw as Request;
-    if (q?.v !== 1 || q.out !== undefined || !this.current()) return;
-    if ((q.op === "claim" ? q.to : q.from) !== this.local.id) return;
+    if (!addressed(q, this.local.id)) return;
+    try {
+      if (!this.sql(true, () => this.current())) return;
+    } catch (error) {
+      if (!(error instanceof CustodyUnavailable)) throw error;
+      refuseBusy(raw, this.local.id); return;
+    }
     if (this.changing || !validSession(q.from) || (q.to !== undefined && !validSession(q.to)) || q.to === q.from ||
       (q.mode !== "handover" && q.mode !== "rotate") || (q.transferId !== undefined && (typeof q.transferId !== "string" || !UUID.test(q.transferId)))) {
       q.out = refused("Invalid or concurrent monitor transfer request"); return;
@@ -216,7 +290,7 @@ export class Custody {
           this.host.freeze();
         } else if ((q.op === "claim" || q.op === "abort") && this.db.prepare("SELECT 1 FROM owners WHERE id=? AND installing IS NOT NULL").get(this.local.id)) {
           this.frozen = true;
-          this.start(resume);
+          this.start(resume, true);
         }
       }
       q.out = result;
@@ -225,17 +299,17 @@ export class Custody {
     } finally { this.changing = false; }
   }
   bind(event: SessionShutdownEvent) {
-    if (!this.current() || !this.frozen || event.reason !== "new" || !event.targetSessionFile) return;
-    this.atomic(() => {
+    if (this.closed || !this.frozen || event.reason !== "new" || !event.targetSessionFile) return;
+    this.sql(true, () => this.current() && this.atomic(() => {
       const offer = this.offer();
       if (offer?.mode === "rotate" && offer.phase === "offered" && !offer.targetFile) {
         this.put(this.local.id, { ...offer, targetFile: event.targetSessionFile });
       }
-    });
+    }));
   }
   close() {
     if (this.closed) return;
     this.closed = true;
-    this.db.close();
+    try { this.db.close(); } catch { /* process exit releases it */ }
   }
 }

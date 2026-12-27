@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { atMaxFires } from "./loop-reducer.ts";
+import type { Guard } from "./runtime/session-runtime.ts";
 import type { CronScheduler } from "./scheduler.ts";
 import type { LoopStore } from "./store.ts";
 import type { LoopEntry, LoopFireOrigin } from "./types.ts";
@@ -15,7 +16,10 @@ export class TriggerSystem {
     private scheduler: CronScheduler,
     private store: LoopStore,
     private onFire: (entry: LoopEntry, origin: LoopFireOrigin, event?: unknown) => void,
-    private active: () => boolean = () => true,
+    private guard: Guard,
+    private active: () => boolean,
+    /** Also proves that the wake can be saved, before anything is used up. */
+    private mayFire: () => boolean,
   ) {}
 
   snapshot() { return Object.fromEntries(this.pending); }
@@ -77,20 +81,19 @@ export class TriggerSystem {
     if (subs.has(entry.id)) return;
 
     const unsub = this.pi.events.on(source, (data: unknown) => {
-      if (!this.active()) return;
-      if (entry.trigger.type === "hybrid") {
-        this.handleHybridFire(entry, data);
-      } else {
-        if (this.matchesFilter(data, filter)) {
-          this.fireLoop(entry, data);
-        }
-      }
+      if (entry.trigger.type !== "hybrid" && !this.matchesFilter(data, filter)) return;
+      // The event will not come again, so it is kept until the database answers.
+      this.guard(() => {
+        if (entry.trigger.type === "hybrid") this.handleHybridFire(entry);
+        else this.fireLoop(entry, data);
+      }, true);
     });
 
     subs.set(entry.id, unsub);
   }
 
-  private handleHybridFire(entry: LoopEntry, _data: unknown): void {
+  private handleHybridFire(entry: LoopEntry): void {
+    if (!this.active()) return;
     const now = Date.now();
     const last = this.lastFireTime.get(entry.id) ?? 0;
     const debounceMs = entry.trigger.type === "hybrid" ? entry.trigger.debounceMs : 0;
@@ -111,11 +114,12 @@ export class TriggerSystem {
 
   private scheduleHybrid(entry: LoopEntry, due: number) {
     this.pending.set(entry.id, due);
-    const timer = setTimeout(() => {
+    const timer = setTimeout(() => this.guard(() => {
+      if (!this.mayFire() || !this.pending.has(entry.id)) return;
       this.hybridTimers.delete(entry.id);
       this.pending.delete(entry.id);
       this.fireLoop(entry);
-    }, Math.max(0, due - Date.now()));
+    }, true), Math.max(0, due - Date.now()));
     timer.unref();
 
     this.hybridTimers.set(entry.id, timer);
@@ -127,7 +131,7 @@ export class TriggerSystem {
   }
 
   private fireLoop(entry: LoopEntry, event?: unknown): void {
-    if (!this.active()) return;
+    if (!this.mayFire()) return;
     const current = this.store.get(entry.id);
     if (current?.status !== "active") {
       this.remove(entry.id);

@@ -38,12 +38,18 @@ export default function (pi: ExtensionAPI) {
       return true;
     } catch (error) { if (!isStaleExtensionContextError(error)) throw error; return false; }
   }
-  function checkpoint() { runtime.checkpoint(); }
+  function guard(fn: () => void, keep?: boolean) { runtime.guard(fn, keep); }
+  function checkpoint(asked?: boolean) { return runtime.checkpoint(asked); }
+  function writable() { return runtime.writable(); }
+  function mayFire() { return current() && writable(); }
+  function problem(message: string) {
+    try { latestCtx?.ui.notify(message, "error"); } catch (error) { debug("notice failed", message, error); }
+  }
   function updateWidget() { widget.update(); }
   const monitors = new JobManager({
-    pi, active: current, checkpoint, update: updateWidget,
+    pi, guard, active: current, checkpoint, writable, update: updateWidget,
     terminal: monitor => terminal(monitor, { store, notices, remove: id => triggers.remove(id), fire: onLoopFire }),
-    problem: message => latestCtx?.ui.notify(message, "error"),
+    problem,
   });
   const widget = new LoopWidget(store, monitors);
   function emitExpired(entry: LoopEntry, disposition: LoopExpiryDisposition, source: LoopExpirySource, reason: LoopExpiryReason) {
@@ -56,7 +62,7 @@ export default function (pi: ExtensionAPI) {
   }
   function createScheduler() {
     return new CronScheduler(store, (entry, origin, dueAt) => onLoopFire(entry, undefined, origin, dueAt),
-      (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), current);
+      (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), current, mayFire);
   }
   function createTriggers() {
     return new TriggerSystem(pi, scheduler, store, (entry, origin, data) => {
@@ -64,7 +70,7 @@ export default function (pi: ExtensionAPI) {
       const event = entry.trigger.type === "event" && ["monitor:done", "monitor:finished", "monitor:error"].includes(entry.trigger.source);
       const monitor = event && id ? monitors.get(id) : undefined;
       onLoopFire(entry, monitor?.status !== "running" ? monitor : undefined, origin);
-    }, current);
+    }, guard, current, mayFire);
   }
   const pendingReadOnlyRetirements = new Set<string>();
   function retireReadOnlyLoop(loopId: string) {
@@ -88,7 +94,7 @@ export default function (pi: ExtensionAPI) {
     latestCtx?.ui.notify(`Read-only loop #${entry.id} was paused because pi-ask could not enforce its tool restrictions.`, "error");
   }
   const notices = createNotificationRuntime({
-    pi, active: current, checkpoint,
+    pi, guard, active: current, verify: () => runtime.verify() && current(), checkpoint,
     session: () => latestCtx && { id: latestCtx.sessionManager.getSessionId(), entries: () => latestCtx?.sessionManager.getEntries?.() ?? [] },
     getHasPendingMessages: () => latestCtx?.hasPendingMessages() ?? false,
     getIsIdle: () => latestCtx?.isIdle() ?? true,
@@ -124,7 +130,7 @@ export default function (pi: ExtensionAPI) {
     pi.events.emit("loop:fire", structuredClone(event));
   }
   function onLoopFire(entry: LoopEntry, monitor?: MonitorEntry, origin: LoopFireOrigin = monitor ? "monitor" : "dynamic", dueAt?: number) {
-    if (!current()) return;
+    if (!mayFire()) return;
     const live = store.get(entry.id);
     if (live?.status !== "active") { triggers.remove(entry.id); return; }
     if (live.readOnly && !isReadOnlyWakeGuardAvailable(pi)) {
@@ -150,7 +156,7 @@ export default function (pi: ExtensionAPI) {
     if (atMaxFires(delivered) && !delivered.readOnly) { triggers.remove(delivered.id); store.delete(delivered.id); widget.update(); }
   }
   const runtime = registerSessionRuntimeHooks({
-    pi, monitors, notices, current,
+    pi, monitors, notices, current, problem,
     open(id) {
       store = new LoopStore(resolveLoopStorePath(id));
       widget.setStore(store);
@@ -169,12 +175,12 @@ export default function (pi: ExtensionAPI) {
     },
     expire: (entry, disposition, reason) => emitExpired(entry, disposition, "session_recovery", reason),
   });
-  pi.events.on("monitor:finished", (event: unknown) => {
+  pi.events.on("monitor:finished", (event: unknown) => guard(() => {
     const id = (event as { monitorId?: string }).monitorId;
     if (!id || !current()) return;
     notices.discardMonitorSignals(id);
-  });
-  pi.events.on("monitor:signal", (event: unknown) => {
+  }));
+  pi.events.on("monitor:signal", (event: unknown) => guard(() => {
     const data = event as { monitorId?: string; outcome?: unknown };
     if (!data.monitorId || !current()) return;
     const monitor = monitors.get(data.monitorId);
@@ -184,12 +190,17 @@ export default function (pi: ExtensionAPI) {
       if (scheduler.expire(entry)) continue;
       onLoopFire({ ...entry, prompt: `${entry.prompt}\nMonitor #${data.monitorId} signal (untrusted command output): ${JSON.stringify(data.outcome)}. The monitor remains subscribed; do not recreate it for this signal.` }, monitor);
     }
-  });
+  }));
+  // A tool or command waits for the database; a screen that repaints does not.
+  function owned(asked = true) {
+    if (!runtime.active(asked) || !current()) throw new Error("Monitor custody transferred or inactive");
+  }
   const shared = {
     pi, updateWidget,
-    getStore: () => { if (!current()) throw new Error("Monitor custody transferred or inactive"); return store; },
-    getMonitorManager: () => { if (!current()) throw new Error("Monitor custody transferred or inactive"); return monitors; },
-    getTriggerSystem: () => triggers, onDynamicLoopActivated: onLoopFire, onLoopStopped: notices.discardLoop,
+    getStore: (asked?: boolean) => { owned(asked); return store; },
+    getMonitorManager: (asked?: boolean) => { owned(asked); return monitors; },
+    // The loop exists already: its first wake waits for the database, the tool does not fail.
+    getTriggerSystem: () => triggers, onDynamicLoopActivated: (entry: LoopEntry) => guard(() => onLoopFire(entry), true), onLoopStopped: notices.discardLoop,
     onMonitorStopping: notices.discardMonitorSignals,
   };
   registerMonitorsCommand(shared);

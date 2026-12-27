@@ -4,9 +4,10 @@ import type { CronScheduler } from "../scheduler.ts";
 import type { LoopStore } from "../store.ts";
 import type { TriggerSystem } from "../trigger-system.ts";
 import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.ts";
-import { Custody, validSession, type Work } from "./custody.ts";
+import { Custody, CustodyUnavailable, refuseBusy, validSession, type Work } from "./custody.ts";
 import type { NotificationRuntime } from "./notification-runtime.ts";
 import { isReadOnlyWakeGuardAvailable } from "./read-only-guard-runtime.ts";
+import { isStaleExtensionContextError } from "./stale-context.ts";
 
 interface Options {
   pi: ExtensionAPI;
@@ -16,10 +17,20 @@ interface Options {
   setContext(ctx: ExtensionContext | undefined): void;
   paint(): void;
   current(): boolean;
+  problem(message: string): void;
   retire(): void;
   recover(): void;
   expire(entry: LoopEntry, disposition: LoopExpiryDisposition, reason: LoopExpiryReason): void;
 }
+
+/** Runs a callback that pi or a timer calls, so that none can end the process.
+ * While the database is unavailable the callback does nothing: state is retried
+ * by the next tick, and `keep` repeats a callback that carries its own news. */
+export type Guard = (fn: () => void, keep?: boolean) => void;
+
+const RETRY_MIN_MS = 250;
+const RETRY_MAX_MS = 5_000;
+const TELL_AFTER_MS = 60_000;
 
 /** The lifecycle hook is the only authority for the session identity. No bus
  * message supplies a file path, executable code, or a runtime generation. */
@@ -32,7 +43,100 @@ export function registerSessionRuntimeHooks(options: Options) {
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let closed = false;
   let ready = false;
-  const active = () => !closed && (!sessionId || (ready && custody?.active() === true));
+  /** Opens the custody record; stays set until the database has let it. */
+  let connect: ((asked: boolean) => void) | undefined;
+  let outage: { since: number; until: number; delay: number; told: boolean } | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  /** Memory is ahead of the database. Nothing is sent or used up until it is not. */
+  let unsaved = false;
+  let deferred: Array<() => void> = [];
+  let settling = false;
+  let patient = false; // An asked settle() also waits for what it replays.
+  let depth = 0;
+  let lastFault: string | undefined;
+  // One answer serves everything that runs synchronously from here.
+  let known: { mine?: boolean; saved?: boolean } | undefined;
+  function answers() {
+    if (!known) { known = {}; queueMicrotask(() => { known = undefined; }); }
+    return known;
+  }
+  function later() {
+    if (closed || retry) return;
+    retry = setTimeout(() => { retry = undefined; guard(flush); }, Math.max(0, (outage?.until ?? 0) - performance.now()));
+    retry.unref();
+  }
+  /** The only way to the database: a tick backs off, an asked call does not. */
+  function ask<T>(waits: boolean, fn: (asked: boolean) => T): T {
+    const asked = waits || patient;
+    try {
+      if (!asked && outage && performance.now() < outage.until) throw new CustodyUnavailable();
+      return fn(asked);
+    } catch (error) {
+      if (!(error instanceof CustodyUnavailable)) throw error;
+      if (error.cause) {
+        const delay = Math.min(RETRY_MAX_MS, outage ? outage.delay * 2 : RETRY_MIN_MS);
+        outage = { since: outage?.since ?? Date.now(), told: outage?.told ?? false, delay, until: performance.now() + delay };
+        if (!outage.told && Date.now() - outage.since >= TELL_AFTER_MS) {
+          outage.told = true;
+          options.problem("The monitor database has been busy or unusable for a minute (~/.pi/loops/monitor-v1). Monitors and loops of this session wait for it; running commands go on. No wake is lost.");
+        }
+      }
+      later();
+      throw error;
+    }
+  }
+  function fault(error: unknown) {
+    if (isStaleExtensionContextError(error)) return;
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== lastFault) options.problem(`A monitor callback failed: ${message}`);
+    lastFault = message;
+  }
+  /** Catch up before anything new: connect, save, then replay kept callbacks. */
+  function settle(asked = false) {
+    if (closed || !sessionId || settling) return;
+    settling = true;
+    patient = asked;
+    try {
+      connect?.(asked);
+      if (unsaved && ready) checkpoint(asked, true);
+      while (deferred[0]) {
+        try { deferred[0](); } catch (error) {
+          if (error instanceof CustodyUnavailable) throw error;
+          fault(error);
+        }
+        deferred.shift();
+      }
+    } finally { settling = patient = false; }
+  }
+  const guard: Guard = (fn, keep) => {
+    depth++;
+    try {
+      if (depth === 1) settle();
+      fn();
+    } catch (error) {
+      if (!(error instanceof CustodyUnavailable)) fault(error);
+      else if (!closed) { if (keep) deferred.push(fn); later(); }
+    } finally { depth--; }
+  };
+  function active(asked = false): boolean {
+    if (closed) return false;
+    if (!sessionId) return true;
+    if (asked) settle(true);
+    if (connect) throw new CustodyUnavailable();
+    if (!ready || !custody) return false;
+    const now = answers();
+    if (now.mine === undefined) {
+      const owner = custody;
+      now.mine = ask(asked, waits => owner.active(waits));
+      if (!unsaved) outage = undefined;
+    }
+    return now.mine;
+  }
+  /** The last look before a message leaves: another process may own it by now. */
+  function verify() {
+    known = undefined;
+    return active();
+  }
   function work(transferFrom?: string): Work {
     const jobs = monitors.refs();
     const unfinished = jobs.filter(job => !job.handled).map(job => job.waitId);
@@ -40,8 +144,31 @@ export function registerSessionRuntimeHooks(options: Options) {
     return { jobs, counter: monitors.counter, notifications: notices.snapshot(unfinished, transferFrom),
       clocks: local!.scheduler.snapshot(), debounce: local!.triggers.snapshot() };
   }
-  function checkpoint() {
-    if (ready && !closed && custody?.active()) custody.save(work());
+  /** Saves the state, or marks it for the next tick. `strict` callers must not
+   * go on without the save. False when this runtime owns nothing to save. */
+  function checkpoint(asked = false, strict = asked): boolean {
+    if (closed) return false;
+    if (!sessionId) return true;
+    if (!ready || !custody) return false;
+    const owner = custody, now = answers();
+    now.saved = false;
+    try {
+      now.mine = now.saved = ask(asked, waits => owner.save(work(), waits));
+      unsaved = false;
+      outage = undefined;
+      return now.mine;
+    } catch (error) {
+      if (!(error instanceof CustodyUnavailable)) throw error;
+      unsaved = true;
+      if (strict) throw error;
+      return false;
+    }
+  }
+  /** Before a loop is used up or a finished monitor is told, prove that the
+   * database takes writes, so that the wake can be saved with it. */
+  function writable(): boolean {
+    if (!sessionId || known?.saved) return true;
+    return checkpoint(false, true);
   }
   function flush() {
     if (!current()) return;
@@ -54,10 +181,12 @@ export function registerSessionRuntimeHooks(options: Options) {
   function resume(saved?: Work) {
     const { store, triggers } = local!;
     const at = Date.now();
+    connect = undefined;
     store.snapshot();
     monitors.restore(saved?.jobs ?? [], saved?.counter ?? 1);
     notices.restore(saved?.notifications);
     ready = true;
+    answers().mine = true; // custody.start has just read our lease
     if (!saved || saved.clean) options.recover();
     for (const record of store.expireEntries(at)) options.expire(record.entry, record.disposition, record.reason);
     // Only an actual transfer or unexpected process death resumes subscriptions.
@@ -75,7 +204,7 @@ export function registerSessionRuntimeHooks(options: Options) {
       // Restore state synchronously; defer delivery until all startup listeners
       // (and the handoff sender on the same stack) can establish the owner.
       const owner = custody;
-      setImmediate(() => { if (owner === custody && current()) flush(); });
+      setImmediate(() => guard(() => { if (owner === custody && current()) flush(); }));
     }
     options.paint();
   }
@@ -86,6 +215,9 @@ export function registerSessionRuntimeHooks(options: Options) {
     identity = () => ctx.sessionManager.getSessionId();
     closed = false;
     ready = false;
+    unsaved = false;
+    deferred = [];
+    outage = known = connect = undefined;
     if (!validSession(id)) throw new Error("Invalid Pi session identity");
     options.setContext(ctx);
     local = options.open(id);
@@ -94,7 +226,8 @@ export function registerSessionRuntimeHooks(options: Options) {
       const { history, pending } = notices.snapshot();
       return !!(store.list().length || monitors.refs().length || pending.length || history.length);
     };
-    custody = new Custody({ id, file: ctx.sessionManager.getSessionFile(), start: event }, {
+    const identified = { id, file: ctx.sessionManager.getSessionFile(), start: event };
+    const host: ConstructorParameters<typeof Custody>[1] = {
       active: hasWork,
       snapshot: () => ({ store: store.snapshot(), ...work(id) }),
       unresolved() {
@@ -118,6 +251,9 @@ export function registerSessionRuntimeHooks(options: Options) {
       },
       freeze() {
         ready = false;
+        unsaved = false;
+        deferred = [];
+        known = connect = undefined;
         triggers.stop();
         monitors.detach();
         notices.restore();
@@ -128,29 +264,58 @@ export function registerSessionRuntimeHooks(options: Options) {
         triggers.stop();
         store.install(bundle.store);
       },
-    });
-    custody.start(resume);
-    heartbeat = setInterval(() => { if (current()) flush(); }, 30_000);
+    };
+    heartbeat = setInterval(() => guard(() => { if (current()) flush(); }), 30_000);
     heartbeat.unref();
+    connect = asked => {
+      const again = connect;
+      try {
+        ask(asked, () => {
+          const next = new Custody(identified, host, asked);
+          custody = next;
+          try { next.start(resume, asked); } catch (error) {
+            if (error instanceof CustodyUnavailable) { next.close(); custody = undefined; }
+            throw error;
+          }
+        });
+        connect = undefined;
+        if (custody?.uncleared) unsaved = true;
+        if (unsaved) later(); else outage = undefined;
+      } catch (error) {
+        // Only an unavailable database is worth another try.
+        connect = error instanceof CustodyUnavailable ? again : undefined;
+        if (connect) ready = false;
+        throw error;
+      }
+    };
+    try { connect(true); } catch (error) { if (!(error instanceof CustodyUnavailable)) throw error; }
   }
-  pi.events.on("todo-monitor:transfer", raw => {
-    if (!closed && sessionId && identity?.() === sessionId) custody?.answer(raw, resume);
-  });
+  /** Synchronous requests: the asker reads the answer when emit returns. */
+  function reply(fn: () => void) {
+    try { fn(); } catch (error) { if (!(error instanceof CustodyUnavailable)) fault(error); }
+  }
+  pi.events.on("todo-monitor:transfer", raw => reply(() => {
+    if (closed || !sessionId || identity?.() !== sessionId) return;
+    try { settle(true); } catch (error) { refuseBusy(raw, sessionId); throw error; }
+    custody?.answer(raw, resume);
+    if (custody?.uncleared) { unsaved = true; later(); }
+  }));
   // Asked before a reload from outside: do this session's monitors and loops survive it?
-  pi.events.on("todo-monitor:reload", raw => {
-    if (current() && !monitors.unresolved().length) (raw as { out?: unknown }).out = { ok: true, keeps: true };
-  });
+  pi.events.on("todo-monitor:reload", raw => reply(() => {
+    if (active(true) && current() && !monitors.unresolved().length) (raw as { out?: unknown }).out = { ok: true, keeps: true };
+  }));
   pi.events.on("todo:changed", (data: unknown) => {
     const change = data as { v?: number; sessionId?: string; tasks?: unknown };
-    if (change?.v === 1 && change.sessionId === sessionId && current()) notices.changed(change.tasks);
+    if (change?.v !== 1 || change.sessionId !== sessionId) return;
+    guard(() => { if (current()) notices.changed(change.tasks); }, true);
   });
   pi.on("session_start", start);
-  pi.on("turn_start", (_event, ctx) => {
+  pi.on("turn_start", (_event, ctx) => guard(() => {
     if (!current()) return;
     options.setContext(ctx);
     local?.scheduler.pump(Date.now());
-  });
-  pi.on("before_agent_start", (_event, ctx) => { if (current()) options.setContext(ctx); });
+  }));
+  pi.on("before_agent_start", (_event, ctx) => guard(() => { if (current()) options.setContext(ctx); }));
   pi.on("agent_start", (_event, ctx) => {
     if (closed) return;
     notices.syncRuntimeState({ agentRunning: true, hasPendingMessages: ctx.hasPendingMessages() });
@@ -161,29 +326,46 @@ export function registerSessionRuntimeHooks(options: Options) {
     if (closed) return;
     options.setContext(ctx);
     notices.syncRuntimeState({ agentRunning: false, hasPendingMessages: ctx.hasPendingMessages() });
-    if (!current()) return;
-    monitors.refresh();
-    notices.reconcile();
-    notices.late();
+    guard(() => {
+      if (!current()) return;
+      monitors.refresh();
+      notices.reconcile();
+      notices.late();
+    });
+    // Each flush checks the owner itself and never rejects.
     await notices.flushPendingNotifications({ ignorePendingMessages: true });
-    if (!current()) return;
     await notices.flushPendingNotifications({ ignorePendingMessages: true });
-    if (!current()) return;
-    options.retire();
-    local?.scheduler.pump(Date.now());
+    guard(() => {
+      if (!current()) return;
+      options.retire();
+      local?.scheduler.pump(Date.now());
+    });
   });
   pi.on("session_shutdown", async event => {
     if (closed) return;
-    const stop = active();
-    // A reload keeps the session: leave the state a sudden exit would, and the
-    // next runtime of this session picks up the same runners and wakes.
-    const keep = stop && (event as { reason?: string }).reason === "reload";
-    if (keep) { notices.reconcile(); checkpoint(); }
+    let stop = false, keep = false;
+    reply(() => {
+      try {
+        stop = active(true);
+        // A reload keeps the session: leave the state a sudden exit would, and the
+        // next runtime of this session picks up the same runners and wakes.
+        keep = stop && (event as { reason?: string }).reason === "reload";
+        if (keep) { notices.reconcile(); checkpoint(true); }
+      } catch (error) {
+        // Not known to be ours, so nothing is stopped. The last saved state
+        // stands, as after a sudden exit.
+        keep = true;
+        if (unsaved || deferred.length || monitors.list().some(monitor => monitor.status === "running")) options.problem("The monitor database did not answer at the end of this session. Its running commands were left alone; open the session again to pick them up.");
+        throw error;
+      }
+    });
     closed = true;
     clearInterval(heartbeat);
+    clearTimeout(retry);
+    retry = undefined;
     local?.triggers.stop();
     try {
-      custody?.bind(event);
+      reply(() => custody?.bind(event));
       if (keep) monitors.detach();
       else if (stop) {
         notices.reconcile();
@@ -191,10 +373,14 @@ export function registerSessionRuntimeHooks(options: Options) {
         options.retire();
         const history = notices.snapshot().history;
         await monitors.shutdown(jobs => {
-          if (!custody?.active()) return false;
-          custody.save(jobs.length || history.length ? { clean: true, counter: monitors.counter, jobs, clocks: {}, debounce: {},
-            notifications: { history, pending: [], signals: [] } } : undefined);
-          return true;
+          try {
+            return custody?.save(jobs.length || history.length ? { clean: true, counter: monitors.counter, jobs, clocks: {}, debounce: {},
+              notifications: { history, pending: [], signals: [] } } : undefined, true) === true;
+          } catch (error) {
+            // The runners keep their results; the next start reads them.
+            if (error instanceof CustodyUnavailable) return false;
+            throw error;
+          }
         });
       } else monitors.detach();
     } finally {
@@ -202,5 +388,5 @@ export function registerSessionRuntimeHooks(options: Options) {
       options.setContext(undefined);
     }
   });
-  return { active, checkpoint };
+  return { active, verify, writable, checkpoint, guard };
 }

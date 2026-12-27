@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { MAX_RUNNING_MONITORS, MONITOR_RETENTION_MS } from "../monitor-manager.ts";
 import { MonitorOutputLog } from "../monitor-output-log.ts";
+import { CustodyUnavailable } from "../runtime/custody.ts";
 import type { MonitorEntry, MonitorProgress } from "../types.ts";
 import { directory, type JobRef, type JobSnapshot, privateDirectory, root, writeRecord } from "./files.ts";
 import { LOST_RUNNER, type Observation, observe, placeholder, readJob, verifyJob } from "./status.ts";
@@ -17,8 +18,12 @@ interface Job extends Observation {
 }
 interface JobOptions {
   pi: ExtensionAPI;
+  guard(fn: () => void): void;
   active(): boolean;
-  checkpoint(): void;
+  /** Asked: waits, and throws when the state was not saved. */
+  checkpoint(asked?: boolean): boolean;
+  /** Throws while the database cannot save a wake; false when displaced. */
+  writable(): boolean;
   update(): void;
   terminal(entry: MonitorEntry): void;
   problem(message: string): void;
@@ -50,7 +55,8 @@ function spawnOnce(job: Job) {
     const child = spawn(process.execPath, [script], { stdio: [fd, "ignore", "ignore"], detached: true, windowsHide: true });
     child.on("error", () => {
       if (existsSync(join(dir, "started")) || !existsSync(dir)) return;
-      writeRecord(join(dir, "state"), { entry: { ...placeholder(job.ref), status: "error", completedAt: Date.now() }, signal: 0 }, true);
+      try { writeRecord(join(dir, "state"), { entry: { ...placeholder(job.ref), status: "error", completedAt: Date.now() }, signal: 0 }, true); }
+      catch { /* full disk: with no heartbeat the job ends as lost */ }
     });
     child.unref();
   } finally { closeSync(fd); }
@@ -86,7 +92,8 @@ export class JobManager {
 
   launch(id: string) {
     const job = this.jobs.get(id)!;
-    this.options.checkpoint();
+    // Without its reference on record, a command could outlive every owner.
+    if (!this.options.checkpoint(true)) throw new Error("Monitor transfer in progress");
     spawnOnce(job);
     this.observe();
     const { command, description, timeout, startedAt } = job.entry;
@@ -121,7 +128,7 @@ export class JobManager {
   }
   get counter() { return this.nextId; }
   private observe() {
-    this.timer ??= setInterval(() => this.refresh(), 250);
+    this.timer ??= setInterval(() => this.options.guard(() => this.refresh()), 250);
     this.timer.unref();
   }
   detach() {
@@ -144,6 +151,7 @@ export class JobManager {
     for (const job of this.jobs.values()) {
       try {
         if (job.ref.handled && (job.entry.completedAt ?? Infinity) + MONITOR_RETENTION_MS <= Date.now()) {
+          if (!this.options.writable()) return;
           this.jobs.delete(job.ref.id);
           this.options.checkpoint();
           this.cleanup(job);
@@ -155,7 +163,8 @@ export class JobManager {
         if (!current) continue;
         this.consume(job, current.value);
         job.stamp = current.stamp;
-      } catch {
+      } catch (error) {
+        if (error instanceof CustodyUnavailable) throw error; // Not a fault of the job: the next tick reads it again.
         problem = `Monitor #${job.ref.id} custody is uncertain. Inspect the runner and storage; no command was replayed.`;
       }
     }
@@ -165,6 +174,8 @@ export class JobManager {
   }
   private consume(job: Job, current: JobSnapshot) {
     const { ref, entry: old } = job;
+    const news = !ref.handled && (current.entry.status !== "running" || current.signal > (ref.signal ?? 0));
+    if (news && !this.options.writable()) return;
     const entry = { ...current.entry, command: old.command, description: old.description };
     job.entry = entry;
     job.captureError = current.captureError;
@@ -214,7 +225,8 @@ export class JobManager {
     while (Date.now() - start < 8_000) {
       const current = readJob(job.ref);
       if (current.entry.status !== "running") {
-        if (!shutdown && this.options.active()) this.consume(job, current);
+        try { if (!shutdown && this.options.active()) this.consume(job, current); }
+        catch (error) { if (!(error instanceof CustodyUnavailable)) throw error; } // The next tick records the stop.
         return current.entry.stopReason === "manual";
       }
       await new Promise(resolve => setTimeout(resolve, 50));

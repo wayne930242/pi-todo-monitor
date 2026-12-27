@@ -1,95 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { child, claim, createJob, createLoop, file, home, jobPath, make, resolveLoopStorePath, savedOffer, source, store, tick, until, uuid, waitToken, watch } from './harness.mjs';
 
-const child = process.argv[2] === '--source';
-const home = child ? process.env.HOME : mkdtempSync(join(tmpdir(), 'monitor-handoff-'));
-process.env.HOME = process.env.USERPROFILE = home;
-if (!child) after(() => rmSync(home, { recursive: true, force: true }));
-const source = process.execArgv.includes('--experimental-transform-types');
-const { default: extension } = await import(source ? '../src/index.ts' : 'pi-todo-monitor');
-const { LoopStore, resolveLoopStorePath } = await import(source ? '../src/api.ts' : 'pi-todo-monitor/api');
-const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
-const waitToken = (text, kind) => {
-  const match = text.match(new RegExp(`${kind}:${uuid}`));
-  assert.ok(match, `missing ${kind} wait id in ${text}`);
-  return match[0];
-};
-const file = (id) => join(home, `session_${id}.jsonl`);
-const store = (id) => new LoopStore(resolveLoopStorePath(id));
-const tick = () => new Promise(resolve => setImmediate(resolve));
-async function until(predicate, attempts = 200) {
-  for (let i = 0; i < attempts; i++) {
-    if (await predicate()) return;
-    await delay(30);
-  }
-  assert.fail('timed out waiting for monitor');
-}
-async function make(id = randomUUID(), options = {}) {
-  const hooks = new Map(), tools = new Map(), bus = new EventEmitter();
-  const entries = options.entries ?? [], messages = [], waits = options.waits ?? [];
-  const events = {
-    on(name, fn) { bus.on(name, fn); return () => bus.off(name, fn); },
-    emit(name, data) { bus.emit(name, data); },
-  };
-  const ctx = {
-    ui: { setStatus() {}, notify() {} }, cwd: home,
-    sessionManager: { getSessionId: () => id, getSessionFile: () => file(id), getEntries: () => entries, getBranch: () => entries },
-    isIdle: () => !options.busy, hasPendingMessages: () => false,
-  };
-  extension({
-    events, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); }, getAllTools() { return []; },
-    on(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
-    sendMessage(message) {
-      if (options.failSend) throw new Error('delivery refused');
-      messages.push(message);
-      if (!options.uncommitted) entries.push({ type: 'custom_message', ...message });
-    },
-  });
-  events.on('todo:waits', req => { req.out = { sessionId: id, waits }; });
-  if (options.guard) {
-    events.on('pi-ask:guard:probe', req => Object.assign(req, { available: true, protocolVersion: 1 }));
-    events.on('pi-ask:guard:acquire', req => {
-      options.guard.push(req);
-      req.response = { status: 'active', acquisitionToken: randomUUID(), ownerId: req.ownerId };
-    });
-  }
-  const hook = async (type, data = {}) => {
-    for (const fn of hooks.get(type) ?? []) await fn({ type, ...data }, ctx);
-  };
-  await hook('session_start', options.start ?? { reason: 'startup' });
-  if (options.busy) await hook('agent_start');
-  return {
-    id, waits, messages, events, hook,
-    async tool(name, args = {}) { return (await tools.get(name).execute('test', args, undefined, undefined, ctx)).content[0].text; },
-    changed(tasks) { events.emit('todo:changed', { v: 1, sessionId: id, tasks }); },
-    async settle() { options.busy = false; await hook('agent_settled'); await tick(); },
-    transfer(op, data = {}) {
-      const q = { v: 1, mode: 'handover', from: id, op, ...data };
-      events.emit('todo-monitor:transfer', q);
-      return q.out;
-    },
-    shutdown(data = { reason: 'quit' }) { return hook('session_shutdown', data); },
-  };
-}
-const claim = (b, a, transferId) => b.transfer('claim', { from: a.id, to: b.id, transferId });
-function savedOffer(source) {
-  const db = new DatabaseSync(join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite'), { readOnly: true });
-  try { return db.prepare('SELECT offer FROM offers WHERE source=?').get(source).offer; }
-  finally { db.close(); }
-}
-const watch = (id, waitsOn, uid = 't_abcdefghij') => ({ uid, id, waitsOn });
-const jobPath = wait => join(home, '.pi', 'loops', 'monitor-v1', wait.slice(8));
-const createLoop = (p, prompt = 'inspect') => p.tool('LoopCreate', { trigger: 'ready', prompt });
-const createJob = (p, options = {}) => p.tool('MonitorCreate', { command: 'printf ready', timeout: 0, ...options });
 const gate = `node -e 'const fs=require("node:fs");fs.appendFileSync("${home}/runs", "x");const t=setInterval(()=>{if(fs.existsSync("${home}/go")){clearInterval(t);console.log("all done")}},25);setTimeout(()=>process.exit(1),9000).unref()'`;
 if (child) {
   const a = await make(process.argv[3], { busy: true });

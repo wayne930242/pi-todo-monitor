@@ -24,7 +24,11 @@ export interface PendingNotification extends LoopFireEvent {
 }
 export interface NotificationRuntimeOptions {
   pi: ExtensionAPI;
+  /** Never throws. A delivery that finds the database unavailable leaves its queue as it is. */
+  guard: (fn: () => void) => void;
   active: () => boolean;
+  /** Reads the owner again instead of trusting this tick's answer. */
+  verify: () => boolean;
   checkpoint: () => void;
   session: () => { id: string; entries: () => SessionEntry[] } | undefined;
   getHasPendingMessages: () => boolean;
@@ -105,7 +109,7 @@ function lifecycleLabel(monitor: MonitorEntry | undefined): string {
   return lines.join(" · ");
 }
 
-export function createNotificationRuntime({ pi, active, checkpoint, session, getHasPendingMessages, getIsIdle, getMonitor, getLoop, onReadOnlyGuardUnavailable, onReadOnlyNotificationDelivered, onReadOnlyTerminalNotificationDiscarded, debug }: NotificationRuntimeOptions): NotificationRuntime {
+export function createNotificationRuntime({ pi, guard, active, verify, checkpoint, session, getHasPendingMessages, getIsIdle, getMonitor, getLoop, onReadOnlyGuardUnavailable, onReadOnlyNotificationDelivered, onReadOnlyTerminalNotificationDiscarded, debug }: NotificationRuntimeOptions): NotificationRuntime {
   let state: NotificationReducerState = { notificationsByKey: {}, agentRunning: false, hasPendingMessages: false };
   let flushPromise: Promise<void> | undefined;
   let sessionGeneration = 0;
@@ -165,9 +169,9 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     for (const item of history) {
       if (!matches.some(row => row.waitsOn === item.waitId)) continue;
       const { monitorId, loopId, readOnly, summary, waitId } = item;
-      void enqueue({ key: `wait:${waitId}`, waitOnly: true, waitIds: [waitId], timestamp: Date.now(), loopId, monitorId,
+      enqueue({ key: `wait:${waitId}`, waitOnly: true, waitIds: [waitId], timestamp: Date.now(), loopId, monitorId,
         deliveryGroup: monitorId ? "monitor-terminal" : undefined, readOnly, trigger: "todo:waits", recurring: false,
-        prompt: summary, message: `[pi-loop-monitor] ${summary}`, sessionGeneration, sourceEpoch: loopEpoch(loopId) });
+        prompt: summary, message: `[pi-loop-monitor] ${summary}`, sessionGeneration, sourceEpoch: loopEpoch(loopId) }).catch(error => debug?.("late wake failed", error));
     }
   }
   function apply(event: NotificationReducerEvent) { const result = reduceNotificationState(state, event); state = result.state; return result; }
@@ -353,7 +357,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
         ? formatMonitorDigest(notifications) : notifications.map(item => item.message).join("\n\n");
       const details = notifications.length > 1 ? { ...deliveryDetails(primary), ...digestDetails(notifications) } : deliveryDetails(primary);
       const noticeIds = notifications.map(item => item.noticeId);
-      if (!active()) throw new Error("Stale monitor owner");
+      if (!verify()) throw new Error("Stale monitor owner");
       pi.sendMessage({ customType: "pi-loop-monitor", content: content + annotation, display: false, details: { ...details, noticeIds, todoWaits } }, { deliverAs: "steer", triggerTurn: true });
       inFlight = notifications;
       reconcile();
@@ -412,7 +416,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
     if (flushPromise) return flushPromise;
     // Let all synchronous event listeners and the dedicated completion loop
     // contribute before taking a single, idle-safe receipt out of the mailbox.
-    flushPromise = Promise.resolve().then(() => {
+    flushPromise = Promise.resolve().then(() => guard(() => {
       if (!active() || !reconcile() || !queued().length) return;
       // A coordinator may still be accepting other participants. Leave the durable queue intact until the next settle or heartbeat.
       const probe = { v: 1, sessionId: session()?.id, defer: false };
@@ -426,7 +430,7 @@ export function createNotificationRuntime({ pi, active, checkpoint, session, get
         checkpoint();
         if (result.disposition !== "discarded") return;
       }
-    }).finally(() => { flushPromise = undefined; });
+    })).finally(() => { flushPromise = undefined; });
     return flushPromise;
   }
   async function enqueue(notification: PendingNotification, source: "system" | "monitor" = "system") {
