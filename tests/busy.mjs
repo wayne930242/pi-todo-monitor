@@ -233,6 +233,20 @@ test('events of one loop held during the lock are replayed as one fire', async t
   assert.deepEqual(store(a.id).list().map(loop => loop.fireCount), [1, 1]);
 });
 
+test('an event during a reload that cannot open the database is kept', { timeout: 60000 }, async t => {
+  const a = await make();
+  closing(t, a);
+  await createLoop(a, 'event after reload');
+  await a.shutdown({ reason: 'reload' });
+  const release = hold();
+  const b = await make(a.id, { start: { reason: 'reload' } });
+  closing(t, b);
+  b.events.emit('ready');
+  release();
+  await exactly(b, 1);
+  assert.match(b.messages[0].content, /event after reload/);
+});
+
 test('an event caught by the lock is part of the next transfer', async t => {
   const a = await make(undefined, { busy: true }), b = await make();
   closing(t, a, b);

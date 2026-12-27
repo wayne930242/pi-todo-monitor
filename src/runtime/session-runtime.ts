@@ -308,6 +308,7 @@ export function registerSessionRuntimeHooks(options: Options) {
         throw error;
       }
     };
+    triggers.listen();
     try { connect(true); } catch (error) { if (!(error instanceof CustodyUnavailable)) throw error; }
   }
   /** Synchronous requests: the asker reads the answer when emit returns. */

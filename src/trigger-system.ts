@@ -25,20 +25,28 @@ export class TriggerSystem {
 
   snapshot() { return Object.fromEntries(this.pending); }
 
+  /** Hear events before the database is open; the guard keeps them until it is.
+   * A loop that start() then finds retired drops its event. */
+  listen(): void {
+    for (const entry of this.store.list()) {
+      if (entry.status !== "active" || entry.monitorWaitId) continue;
+      if (entry.trigger.type !== "event" && entry.trigger.type !== "hybrid") continue;
+      const event = entry.trigger.type === "hybrid" ? entry.trigger.event : entry.trigger;
+      this.subscribeEvent(entry, event.source, event.filter);
+    }
+  }
+
   start(clocks?: Record<string, number>, debounce?: Record<string, number>): void {
     this.scheduler.start(clocks);
     for (const entry of this.store.list()) {
       if (entry.status !== "active") continue;
-      if (entry.trigger.type !== "event" && entry.trigger.type !== "hybrid") continue;
-      if (entry.monitorWaitId) continue;
       const due = debounce?.[entry.id];
       if (entry.trigger.type === "hybrid" && due !== undefined) {
         this.lastFireTime.set(entry.id, due - entry.trigger.debounceMs);
         this.scheduleHybrid(entry, due);
       }
-      const event = entry.trigger.type === "hybrid" ? entry.trigger.event : entry.trigger;
-      this.subscribeEvent(entry, event.source, event.filter);
     }
+    this.listen();
   }
 
   stop(): void {
