@@ -13,12 +13,13 @@ import { fileURLToPath } from 'node:url';
 // rollback journal: the state of a file whose switch was refused as busy.
 let refuseWal = true;
 const locked = (errcode = 5, message = 'database is locked') => Object.assign(new Error(message), { code: 'ERR_SQLITE_ERROR', errcode });
-let failing, afterRead, afterWrite;
+let failing, afterRead, afterWrite, sqliteVersion;
 for (const [type, name] of [[DatabaseSync, 'exec'], [DatabaseSync, 'prepare'], [StatementSync, 'run'], [StatementSync, 'get']]) {
   const original = type.prototype[name];
   type.prototype[name] = function (...args) {
     if (refuseWal && typeof args[0] === 'string' && /journal_mode\s*=\s*wal/i.test(args[0])) throw locked();
     if (failing && this !== failing.except) throw locked(...failing.error);
+    if (sqliteVersion && name === 'prepare') args[0] = args[0].replace('sqlite_version()', `'${sqliteVersion}'`);
     const result = original.apply(this, args);
     if (name === 'run' && afterWrite) { const act = afterWrite; afterWrite = undefined; act(); }
     if (name === 'get' && afterRead) { const act = afterRead; afterRead = undefined; act(); }
@@ -325,6 +326,10 @@ test('the first start switches to WAL privately; a runtime already connected kee
   assert.equal(old.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
   old.prepare("INSERT INTO owners(id, lease) VALUES ('old', 'l1')").run();
   refuseWal = false;
+  sqliteVersion = '3.50.4'; // Can corrupt a file in WAL mode, so it does not switch one.
+  await (await make()).shutdown();
+  sqliteVersion = undefined;
+  assert.equal(row('PRAGMA journal_mode').journal_mode, 'delete');
   const a = await make();
   closing(t, a);
   assert.equal(row('PRAGMA journal_mode').journal_mode, 'wal');

@@ -88,6 +88,14 @@ function addressed(q: Request, id: string) {
   return q?.v === 1 && q.out === undefined && (q.op === "claim" ? q.to : q.from) === id;
 }
 
+/** Older SQLite can corrupt a WAL file while it resets the log. Fixed in 3.51.3
+ * and in the branches 3.50.7 and 3.44.6: "The WAL-Reset Bug", https://sqlite.org/wal.html */
+export function walIsSafe(version: string) {
+  const [major = 0, minor = 0, patch = 0] = version.split(".").map(Number);
+  if (major !== 3) return major > 3;
+  return minor > 51 || (minor === 51 && patch >= 3) || (minor === 50 && patch >= 7) || (minor === 44 && patch >= 6);
+}
+
 /** SQLite serializes claim vs abort and fences callbacks from displaced Pi
  * runtimes. Only a durable install intent crosses the JSON store boundary. */
 export class Custody {
@@ -129,7 +137,10 @@ export class Custody {
    * journal, which is correct too; the next start tries again. */
   private useWal(path: string) {
     try {
-      this.sql(false, () => this.db.prepare("PRAGMA journal_mode=WAL").get());
+      this.sql(false, () => {
+        const version = this.db.prepare("SELECT sqlite_version() AS version").get()?.version;
+        if (walIsSafe(String(version))) this.db.prepare("PRAGMA journal_mode=WAL").get();
+      });
     } catch (error) { if (!(error instanceof CustodyUnavailable)) throw error; }
     for (const suffix of ["-wal", "-shm"]) {
       try { chmodSync(path + suffix, 0o600); }

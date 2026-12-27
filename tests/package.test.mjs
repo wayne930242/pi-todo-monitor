@@ -30,6 +30,13 @@ test("the custody transition table owns all phase writes and renders the publish
   assert.equal(source.match(/phase: row\[2\]/g)?.length, 1);
 });
 
+test("only a SQLite without the WAL-reset fault may switch the shared file", async () => {
+  const { walIsSafe } = await import("../src/runtime/custody.ts");
+  const safe = ["3.44.6", "3.44.9", "3.50.7", "3.51.3", "3.53.4", "4.0.0"];
+  const unsafe = ["3.44.5", "3.45.0", "3.46.1", "3.50.4", "3.50.6", "3.51.0", "3.51.2", "", "unknown"];
+  assert.deepEqual([...safe, ...unsafe].filter(walIsSafe), safe);
+});
+
 test("npm archive exposes a reloadable Pi extension and compiled Node exports", (t) => {
   const sandbox = mkdtempSync(join(import.meta.dirname, "consumer-"));
   t.after(() => rmSync(sandbox, { recursive: true, force: true }));
