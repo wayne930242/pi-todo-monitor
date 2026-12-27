@@ -136,6 +136,10 @@ export function registerSessionRuntimeHooks(options: Options) {
   pi.events.on("todo-monitor:transfer", raw => {
     if (!closed && sessionId && identity?.() === sessionId) custody?.answer(raw, resume);
   });
+  // Asked before a reload from outside: do this session's monitors and loops survive it?
+  pi.events.on("todo-monitor:reload", raw => {
+    if (current() && !monitors.unresolved().length) (raw as { out?: unknown }).out = { ok: true, keeps: true };
+  });
   pi.events.on("todo:changed", (data: unknown) => {
     const change = data as { v?: number; sessionId?: string; tasks?: unknown };
     if (change?.v === 1 && change.sessionId === sessionId && current()) notices.changed(change.tasks);
@@ -171,12 +175,17 @@ export function registerSessionRuntimeHooks(options: Options) {
   pi.on("session_shutdown", async event => {
     if (closed) return;
     const stop = active();
+    // A reload keeps the session: leave the state a sudden exit would, and the
+    // next runtime of this session picks up the same runners and wakes.
+    const keep = stop && (event as { reason?: string }).reason === "reload";
+    if (keep) { notices.reconcile(); checkpoint(); }
     closed = true;
     clearInterval(heartbeat);
     local?.triggers.stop();
     try {
       custody?.bind(event);
-      if (stop) {
+      if (keep) monitors.detach();
+      else if (stop) {
         notices.reconcile();
         notices.clear("session_shutdown");
         options.retire();

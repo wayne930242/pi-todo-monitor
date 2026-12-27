@@ -18,7 +18,8 @@ pi install npm:pi-todo-monitor
 
 Run `/reload` in Pi after installation.
 The new package reads the existing files under `~/.pi/loops/` without a migration.
-An ordinary reload still stops running monitors.
+A reload keeps running monitors, loops and pending wakes; quitting Pi or switching sessions stops the monitors.
+The reload that installs 0.3.0 over an older version is still run by that version and stops them.
 Finish any monitors started by the older extension before switching: it has no runner to hand over.
 
 ## Surface

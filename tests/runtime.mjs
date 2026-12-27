@@ -698,15 +698,52 @@ test('one failed stop preserves its identity while checkpointing and cleaning th
   assert.equal(b.transfer('probe').ok, true);
 });
 
-test('ordinary reload still stops the command and cleans up private files', async () => {
+test('a quit stops the command and cleans up private files', async () => {
   const a = await make(undefined, { busy: true });
   const wait = waitToken(await createJob(a, { command: `node -e 'setTimeout(()=>{},6000)'` }), 'monitor');
-  const path = join(home, '.pi', 'loops', 'monitor-v1', wait.slice(8));
-  assert.equal(existsSync(path), true);
-  await a.shutdown({ reason: 'reload' });
-  assert.equal(existsSync(path), false);
+  assert.equal(existsSync(jobPath(wait)), true);
+  await a.shutdown({ reason: 'quit' });
+  assert.equal(existsSync(jobPath(wait)), false);
   assert.equal(a.messages.length, 0);
   assert.equal(a.transfer('probe'), undefined);
+});
+
+test('a reload keeps the command running once, with its wait id, onDone and one wake', async t => {
+  const id = randomUUID(), entries = [], runs = join(home, 'reload-runs'), go = join(home, 'reload-go');
+  const command = `node -e 'const fs=require("node:fs");fs.appendFileSync("${runs}","x");const t=setInterval(()=>{if(fs.existsSync("${go}")){clearInterval(t);console.log("all done")}},25);setTimeout(()=>process.exit(1),9000).unref()'`;
+  const a = await make(id, { entries });
+  const wait = waitToken(await createJob(a, { command, onDone: 'finish once' }), 'monitor');
+  await until(() => existsSync(runs));
+  const probe = {}; a.events.emit('todo-monitor:reload', probe);
+  assert.deepEqual(probe.out, { ok: true, keeps: true });
+  await a.shutdown({ reason: 'reload' });
+  assert.equal(existsSync(jobPath(wait)), true);
+  assert.equal(a.transfer('probe'), undefined);
+  const b = await make(id, { entries, start: { reason: 'reload' } });
+  t.after(() => b.shutdown());
+  const list = await b.tool('MonitorList');
+  assert.ok(list.includes(wait)); assert.match(list, /running/);
+  assert.equal(b.messages.length, 0);
+  writeFileSync(go, 'go');
+  await until(() => b.messages.length > 0);
+  await b.settle(); await delay(300);
+  assert.equal(b.messages.length, 1); assert.equal(a.messages.length, 0);
+  assert.match(b.messages[0].content, /finish once/);
+  assert.equal(readFileSync(runs, 'utf8'), 'x');
+});
+
+test('a command that ends while pi reloads wakes the session once afterwards', async t => {
+  const id = randomUUID(), entries = [];
+  const a = await make(id, { entries });
+  const wait = waitToken(await createJob(a, { command: `node -e 'setTimeout(()=>{},400)'`, onDone: 'look at it' }), 'monitor');
+  await a.shutdown({ reason: 'reload' });
+  await delay(1200);
+  const b = await make(id, { entries, start: { reason: 'reload' } });
+  t.after(() => b.shutdown());
+  await until(() => b.messages.length > 0);
+  await b.settle(); await delay(300);
+  assert.equal(b.messages.length, 1);
+  assert.ok((await b.tool('MonitorList')).includes(wait));
 });
 
 test('a failed send stays pending across transfer; a stop refuses a transfer until reaped', async t => {

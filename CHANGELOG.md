@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- `/reload` no longer stops running monitors.
+  The command goes on, and the session keeps its monitor ids, `onDone` prompts, loops and pending wakes. A command that ends during the reload wakes the session once afterwards.
+- `todo-monitor:reload` tells other extensions whether a reload is safe for the monitors of this session.
+- The reload that brings 0.3.0 in still stops them, because the older version runs it.
+
 ## 0.2.1
 
 - Starting a command with `MonitorCreate` no longer wakes the agent once more after its turn: the tool already answered with the monitor.

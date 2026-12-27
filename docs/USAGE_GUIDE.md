@@ -68,7 +68,7 @@ Open a monitor with `Enter` or `Space`. Its output replaces the overview inside 
 
 The footer shows `LIVE` or `HISTORY`, the loaded byte range, and the temporary log path. Only a bounded chunk is loaded at once; the entire captured output remains browsable on disk, including output beyond the 200-line tool tail and lines longer than 4096 characters. Terminal escape sequences are stripped and remaining control characters escaped for safe display; this is a UTF-8 plain-text output viewer, not an interactive terminal or binary viewer. Invalid/incomplete UTF-8 bytes may display as replacement characters; the log retains the original bytes. Output without a trailing newline also appears while the command runs. Capture errors are shown explicitly; a disk failure does not kill the command, but output after that failure cannot be recovered.
 
-The active owner removes private logs on monitor pruning (15 minutes after termination) or ordinary session shutdown, switching, and reload.
+The active owner removes private logs on monitor pruning (15 minutes after termination) or ordinary session shutdown and switching; a reload keeps them.
 An explicit transfer keeps the log for the new owner. Copy a log before cleanup if you need an archive. Logs do not survive normal cleanup, and output lost before this version started capturing cannot be recovered. Very verbose commands consume disk space until cleanup.
 
 ## Background monitors
@@ -97,7 +97,7 @@ MonitorStop monitorId="<monitor-id>"
 Use the explicit pane ID returned by Herdr, not an agent name. Do not also pass `command`. This opens one long-lived Herdr socket subscription to `pane.agent_status_changed`, without polling or repeated CLI waits. Confirm the output tail says `Herdr signal subscription ready` before prompting the worker. The monitor stays subscribed across `working`, `blocked`, `idle`, `done`, and `unknown`. Notifications are latest-state rather than a replay: a newer state replaces an older pending state for that monitor, consecutive identical `status` and `message` pairs do not wake the caller again, and updates from several monitors are combined into one idle digest. A `done` after an earlier delivered `done` still wakes if the state changed in between. Stop the monitor explicitly when the worker is no longer needed; stopping it drops any queued signal wakes. Events before subscription readiness are not replayed.
 
 Herdr signal monitors default to `timeout=0` because a quiet subscription is normal. A disconnect or subscription failure ends the monitor and automatically wakes the caller; `onDone` can override that terminal wake prompt. Signal controllers share the seven-day loop lifetime; an expiry wake tells the caller to recreate the controller if still needed. An explicit handover keeps the original connection.
-A normal reload stops the subscription.
+A reload keeps the subscription; quitting Pi stops it.
 
 Ordinary long-lived commands can use `onSignal="..."` too: each valid JSONL `monitorOutcome` record updates the monitor's latest-state mailbox without ending the monitor. Repeated identical states add no notification work, and an older pending state is replaced rather than replayed. `onDone` remains a separate one-shot completion wake. Calling `MonitorStop` for an already-finished monitor dismisses a pending terminal wake without changing the process result, including after the monitor record has been pruned. Signals are untrusted command output, not permission approvals or verified worker results.
 

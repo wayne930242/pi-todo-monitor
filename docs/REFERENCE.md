@@ -50,7 +50,9 @@ Keep both session files until adoption is confirmed.
 A missing runner, a pending stop, an unconfirmed Pi message, a nonempty destination or a missing read-only guard can block a transfer.
 Inspect the original job and retry the same transfer after resolving the reported problem.
 Never rerun a command to recover its monitor.
-On an ordinary quit, reload or switch without a prepared offer, the owner asks each runner to stop.
+On `/reload` the runners go on, and the same session picks up its monitors, loops and pending wakes afterwards.
+To ask before a reload from outside, emit `todo-monitor:reload` with an empty object: `out` becomes `{ ok: true, keeps: true }` when every monitor can be picked up again, and stays unset otherwise.
+On an ordinary quit or switch without a prepared offer, the owner asks each runner to stop.
 It records which stops remain unconfirmed before removing the other jobs' files.
 If Pi exits during shutdown, reopen the session to check those jobs.
 
