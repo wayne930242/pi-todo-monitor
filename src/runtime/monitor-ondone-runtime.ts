@@ -11,12 +11,14 @@ function appendMonitorOutcome(prompt: string, monitor: MonitorEntry): string {
 interface Hooks {
   store: LoopStore;
   notices: NotificationRuntime;
+  /** A loop that is still there after a crash fires again; a deleted one cannot. */
+  afterSave(fn: () => void): void;
   remove(id: string): void;
   fire(entry: LoopEntry, monitor: MonitorEntry): void;
 }
 
 /** UUID binding, not a callback or a reused local number, survives adoption. */
-export function terminal(monitor: MonitorEntry, { store, notices, remove, fire }: Hooks) {
+export function terminal(monitor: MonitorEntry, { store, notices, afterSave, remove, fire }: Hooks) {
   if (!monitor.waitId) return;
   const lost = monitor.stopReason === "lost";
   if (monitor.stopReason !== "manual") {
@@ -32,7 +34,7 @@ export function terminal(monitor: MonitorEntry, { store, notices, remove, fire }
       fire({ ...loop, prompt: appendMonitorOutcome(prompt, monitor) }, monitor);
     } else notices.discardLoop(loop.id);
     remove(loop.id);
-    store.delete(loop.id);
+    afterSave(() => { store.delete(loop.id); });
   }
   notices.late();
 }

@@ -41,14 +41,15 @@ export default function (pi: ExtensionAPI) {
   function guard(fn: () => void, key?: string) { runtime.guard(fn, key); }
   function checkpoint(asked?: boolean) { return runtime.checkpoint(asked); }
   function writable() { return runtime.writable(); }
+  function afterSave(fn: () => void) { runtime.afterSave(fn); }
   function mayFire() { return current() && writable(); }
   function problem(message: string) {
     try { latestCtx?.ui.notify(message, "error"); } catch (error) { debug("notice failed", message, error); }
   }
   function updateWidget() { widget.update(); }
   const monitors = new JobManager({
-    pi, guard, active: current, checkpoint, writable, update: updateWidget,
-    terminal: monitor => terminal(monitor, { store, notices, remove: id => triggers.remove(id), fire: onLoopFire }),
+    pi, guard, active: current, checkpoint, writable, afterSave, update: updateWidget,
+    terminal: monitor => terminal(monitor, { store, notices, afterSave, remove: id => triggers.remove(id), fire: onLoopFire }),
     problem,
   });
   const widget = new LoopWidget(store, monitors);
@@ -62,7 +63,7 @@ export default function (pi: ExtensionAPI) {
   }
   function createScheduler() {
     return new CronScheduler(store, (entry, origin, dueAt) => onLoopFire(entry, undefined, origin, dueAt),
-      (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), current, mayFire);
+      (entry, disposition) => emitExpired(entry, disposition, "scheduler", "expires_at"), current, mayFire, afterSave);
   }
   function createTriggers() {
     return new TriggerSystem(pi, scheduler, store, (entry, origin, data) => {
@@ -70,7 +71,7 @@ export default function (pi: ExtensionAPI) {
       const event = entry.trigger.type === "event" && ["monitor:done", "monitor:finished", "monitor:error"].includes(entry.trigger.source);
       const monitor = event && id ? monitors.get(id) : undefined;
       onLoopFire(entry, monitor?.status !== "running" ? monitor : undefined, origin);
-    }, guard, current, mayFire);
+    }, guard, current, mayFire, afterSave);
   }
   const pendingReadOnlyRetirements = new Set<string>();
   function retireReadOnlyLoop(loopId: string) {
@@ -137,8 +138,10 @@ export default function (pi: ExtensionAPI) {
       pauseForReadOnlyGuard(live, "pi-ask guard unavailable");
       return;
     }
-    if (atMaxFires(live)) { triggers.remove(live.id); store.delete(live.id); widget.update(); return; }
-    const fired = store.fire(live.id, origin);
+    // Still here at its limit: pi ended before the wake of its last fire was saved.
+    const owed = atMaxFires(live);
+    if (owed && live.readOnly) { triggers.remove(live.id); store.delete(live.id); widget.update(); return; }
+    const fired = owed ? live : store.fire(live.id, origin);
     if (!fired) return;
     const updated = fired.trigger.type === "dynamic" ? store.updateDynamic(fired.id, { dynamic: { awaitingUpdate: true, nextWakeAt: undefined, lastUpdatedAt: Date.now() } }) ?? fired : fired;
     const delivered = { ...updated, prompt: entry.prompt };
@@ -153,7 +156,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     emitLoopFire(delivered, monitor, dueAt);
-    if (atMaxFires(delivered) && !delivered.readOnly) { triggers.remove(delivered.id); store.delete(delivered.id); widget.update(); }
+    if (atMaxFires(delivered) && !delivered.readOnly) { triggers.remove(delivered.id); afterSave(() => { store.delete(delivered.id); widget.update(); }); }
   }
   const runtime = registerSessionRuntimeHooks({
     pi, monitors, notices, current, problem,

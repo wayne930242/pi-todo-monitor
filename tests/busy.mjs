@@ -13,13 +13,14 @@ import { fileURLToPath } from 'node:url';
 // rollback journal: the state of a file whose switch was refused as busy.
 let refuseWal = true;
 const locked = (errcode = 5, message = 'database is locked') => Object.assign(new Error(message), { code: 'ERR_SQLITE_ERROR', errcode });
-let failing, afterRead;
+let failing, afterRead, afterWrite;
 for (const [type, name] of [[DatabaseSync, 'exec'], [DatabaseSync, 'prepare'], [StatementSync, 'run'], [StatementSync, 'get']]) {
   const original = type.prototype[name];
   type.prototype[name] = function (...args) {
     if (refuseWal && typeof args[0] === 'string' && /journal_mode\s*=\s*wal/i.test(args[0])) throw locked();
     if (failing && this !== failing.except) throw locked(...failing.error);
     const result = original.apply(this, args);
+    if (name === 'run' && afterWrite) { const act = afterWrite; afterWrite = undefined; act(); }
     if (name === 'get' && afterRead) { const act = afterRead; afterRead = undefined; act(); }
     return result;
   };
@@ -44,7 +45,7 @@ function hold(sql = 'BEGIN EXCLUSIVE') {
 /** Give the database back before the sessions close, whatever the test did. */
 function closing(t, ...sessions) {
   t.after(async () => {
-    failing = afterRead = undefined;
+    failing = afterRead = afterWrite = undefined;
     for (const release of held) release();
     for (const session of sessions) await session.shutdown();
   });
@@ -374,4 +375,53 @@ test('a checkpoint refused after a wake was sent is retried, not resent', async 
   release();
   await until(() => saved(a.id).notifications.pending.length === 0);
   await exactly(a, 1);
+});
+
+// The lock begins between the proof that a wake can be saved and its save.
+for (const end of ['recovers', 'reloads', 'quits', 'dies']) test(`the lock takes the save of a finished monitor, then pi ${end}: one wake`, { timeout: 60000 }, async t => {
+  const a = await make(undefined, { busy: true });
+  closing(t, a);
+  let release;
+  const finished = [];
+  a.events.on('monitor:finished', event => { finished.push(event); release ??= hold('BEGIN IMMEDIATE'); });
+  await createJob(a, { command: sleeper(200), onDone: 'kept wake' });
+  await until(() => release);
+  await delay(400);
+  assert.equal(store(a.id).list().length, 1, 'the loop outlives a wake that is not saved');
+  if (end === 'reloads' || end === 'quits') await a.shutdown({ reason: end === 'quits' ? 'quit' : 'reload' });
+  release();
+  const p = end === 'recovers' ? a : await make(a.id, { start: { reason: end === 'reloads' ? 'reload' : 'resume' } });
+  closing(t, p);
+  if (end === 'recovers') { await until(() => !store(a.id).list().length); assert.equal(finished.length, 1); }
+  await until(async () => { await p.settle(); return p.messages.length; });
+  await exactly(p, 1);
+  assert.match(p.messages[0].content, /kept wake/);
+  assert.equal(store(a.id).list().length, 0);
+  assert.equal(saved(a.id).jobs[0].handled, true);
+});
+
+for (const [kind, dies, args] of [['one-shot', false, { recurring: false }], ['one-shot', true, { recurring: false }], ['last fire', true, { maxFires: 1 }]]) test(`the lock takes the save of a due ${kind}${dies ? ', then pi dies' : ''}: one wake`, async t => {
+  beats.length = 0;
+  const a = await make();
+  closing(t, a);
+  await a.tool('LoopCreate', { trigger: '5m', prompt: 'one shot', ...args });
+  await createLoop(a, 'opener');
+  a.events.emit('ready'); // Its save also records the schedule.
+  await exactly(a, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.timers.setTime(Date.now() + 11 * 60_000);
+  let release;
+  afterWrite = () => { release = hold('BEGIN IMMEDIATE'); };
+  beats[0]();
+  assert.ok(release);
+  await delay(300);
+  assert.equal(a.messages.length, 1);
+  assert.equal(store(a.id).list().length, 1);
+  release();
+  const p = dies ? await make(a.id) : a, count = dies ? 1 : 2;
+  closing(t, p);
+  await until(async () => { await p.settle(); return p.messages.length >= count; });
+  await exactly(p, count);
+  assert.match(p.messages.at(-1).content, /one shot/);
+  assert.equal(store(a.id).list().length, 0);
 });

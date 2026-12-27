@@ -24,6 +24,8 @@ interface JobOptions {
   checkpoint(asked?: boolean): boolean;
   /** Throws while the database cannot save a wake; false when displaced. */
   writable(): boolean;
+  /** Runs once the wakes queued so far are saved. */
+  afterSave(fn: () => void): void;
   update(): void;
   terminal(entry: MonitorEntry): void;
   problem(message: string): void;
@@ -197,8 +199,10 @@ export class JobManager {
         entry.stopReason === "timeout" ? { error: `No monitor activity for ${entry.timeout}ms` } :
           entry.stopReason === "lost" ? { error: LOST_RUNNER } : {});
       this.options.terminal(entry);
-      ref.handled = true;
-      this.options.checkpoint();
+      this.options.afterSave(() => {
+        ref.handled = true;
+        this.options.checkpoint();
+      });
       if (entry.stopReason === "lost") this.options.problem(`Monitor #${ref.id}: ${LOST_RUNNER}`);
     }
     this.options.update();

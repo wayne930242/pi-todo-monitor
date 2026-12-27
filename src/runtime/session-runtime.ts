@@ -50,6 +50,8 @@ export function registerSessionRuntimeHooks(options: Options) {
   let retry: ReturnType<typeof setTimeout> | undefined;
   /** Memory is ahead of the database. Nothing is sent or used up until it is not. */
   let unsaved = false;
+  /** Clean-up that would lose a wake if pi ended before the wake is saved. */
+  let finishing: Array<() => void> = [];
   const deferred = new Map<string, () => void>();
   let changedTasks: unknown; // The last list named by a todo:changed not handled yet.
   let settling = false;
@@ -161,6 +163,12 @@ export function registerSessionRuntimeHooks(options: Options) {
       now.mine = now.saved = ask(asked, waits => owner.save(work(), waits));
       unsaved = false;
       outage = undefined;
+      // A displaced runtime cleans nothing up: the work is its successor's.
+      const run = finishing;
+      finishing = [];
+      if (now.mine) for (const fn of run) {
+        try { fn(); } catch (error) { finishing.push(fn); fault(error); }
+      }
       return now.mine;
     } catch (error) {
       if (!(error instanceof CustodyUnavailable)) throw error;
@@ -174,6 +182,11 @@ export function registerSessionRuntimeHooks(options: Options) {
   function writable(): boolean {
     if (!sessionId || known?.saved) return true;
     return checkpoint(false, true);
+  }
+  /** Runs `fn` once every queued wake is saved: now, or after the next save. */
+  function afterSave(fn: () => void) {
+    if (unsaved) finishing.push(fn);
+    else if (known?.mine !== false) fn();
   }
   function flush() {
     if (!current()) return;
@@ -221,6 +234,7 @@ export function registerSessionRuntimeHooks(options: Options) {
     closed = false;
     ready = false;
     unsaved = false;
+    finishing = [];
     deferred.clear();
     outage = known = connect = changedTasks = undefined;
     if (!validSession(id)) throw new Error("Invalid Pi session identity");
@@ -257,6 +271,7 @@ export function registerSessionRuntimeHooks(options: Options) {
       freeze() {
         ready = false;
         unsaved = false;
+        finishing = [];
         deferred.clear();
         known = connect = undefined;
         triggers.stop();
@@ -397,5 +412,5 @@ export function registerSessionRuntimeHooks(options: Options) {
       options.setContext(undefined);
     }
   });
-  return { active, verify, writable, checkpoint, guard };
+  return { active, verify, writable, checkpoint, afterSave, guard };
 }

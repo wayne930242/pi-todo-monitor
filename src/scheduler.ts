@@ -23,6 +23,7 @@ export class CronScheduler {
     private active: () => boolean = () => true,
     /** Also proves that the wake can be saved; asked only when one is due. */
     private mayFire: () => boolean = active,
+    private afterSave: (fn: () => void) => void = fn => fn(),
   ) {}
 
   snapshot() { return Object.fromEntries(this.fireTimes); }
@@ -80,8 +81,8 @@ export class CronScheduler {
   }
 
   private retire(entry: LoopEntry): void {
-    this.store.delete(entry.id);
     this.remove(entry.id);
+    this.afterSave(() => { this.store.delete(entry.id); });
   }
 
   private retireExpired(entry: LoopEntry, now = Date.now()): boolean {

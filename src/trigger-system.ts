@@ -20,6 +20,7 @@ export class TriggerSystem {
     private active: () => boolean,
     /** Also proves that the wake can be saved, before anything is used up. */
     private mayFire: () => boolean,
+    private afterSave: (fn: () => void) => void,
   ) {}
 
   snapshot() { return Object.fromEntries(this.pending); }
@@ -131,7 +132,7 @@ export class TriggerSystem {
 
   private retire(entry: LoopEntry): void {
     this.remove(entry.id);
-    this.store.delete(entry.id);
+    this.afterSave(() => { this.store.delete(entry.id); });
   }
 
   private fireLoop(entry: LoopEntry, event?: unknown): void {
