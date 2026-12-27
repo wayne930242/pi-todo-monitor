@@ -215,6 +215,22 @@ test('a loop whose deletion was refused still fires', async t => {
   await exactly(a, 1);
 });
 
+test('events of one loop held during the lock are replayed as one fire', async t => {
+  const a = await make();
+  closing(t, a);
+  await a.tool('LoopCreate', { trigger: 'ready', prompt: 'first', recurring: true, maxFires: 3 });
+  await a.tool('LoopCreate', { trigger: 'ready', prompt: 'second', recurring: true });
+  const fires = [];
+  a.events.on('loop:fire', event => fires.push(event.loopId));
+  const release = hold();
+  for (let i = 0; i < 25; i++) { a.events.emit('ready', { i }); a.changed([]); }
+  release();
+  await until(async () => { await a.settle(); return a.messages.length >= 2; });
+  await exactly(a, 2);
+  assert.deepEqual(fires.sort(), ['1', '2']);
+  assert.deepEqual(store(a.id).list().map(loop => loop.fireCount), [1, 1]);
+});
+
 test('an event caught by the lock is part of the next transfer', async t => {
   const a = await make(undefined, { busy: true }), b = await make();
   closing(t, a, b);

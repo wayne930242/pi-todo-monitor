@@ -25,8 +25,9 @@ interface Options {
 
 /** Runs a callback that pi or a timer calls, so that none can end the process.
  * While the database is unavailable the callback does nothing: state is retried
- * by the next tick, and `keep` repeats a callback that carries its own news. */
-export type Guard = (fn: () => void, keep?: boolean) => void;
+ * by the next tick. A callback that carries its own news is kept under its
+ * `key`, the latest only: replaying many at once would freeze pi. */
+export type Guard = (fn: () => void, key?: string) => void;
 
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 5_000;
@@ -49,7 +50,8 @@ export function registerSessionRuntimeHooks(options: Options) {
   let retry: ReturnType<typeof setTimeout> | undefined;
   /** Memory is ahead of the database. Nothing is sent or used up until it is not. */
   let unsaved = false;
-  let deferred: Array<() => void> = [];
+  const deferred = new Map<string, () => void>();
+  let changedTasks: unknown; // The last list named by a todo:changed not handled yet.
   let settling = false;
   let patient = false; // An asked settle() also waits for what it replays.
   let depth = 0;
@@ -99,23 +101,26 @@ export function registerSessionRuntimeHooks(options: Options) {
     try {
       connect?.(asked);
       if (unsaved && ready) checkpoint(asked, true);
-      while (deferred[0]) {
-        try { deferred[0](); } catch (error) {
+      for (const [key, fn] of deferred) {
+        try { fn(); } catch (error) {
           if (error instanceof CustodyUnavailable) throw error;
           fault(error);
         }
-        deferred.shift();
+        deferred.delete(key);
       }
     } finally { settling = patient = false; }
   }
-  const guard: Guard = (fn, keep) => {
+  const guard: Guard = (fn, key) => {
     depth++;
     try {
       if (depth === 1) settle();
       fn();
     } catch (error) {
       if (!(error instanceof CustodyUnavailable)) fault(error);
-      else if (!closed) { if (keep) deferred.push(fn); later(); }
+      else if (!closed) {
+        if (key) { deferred.delete(key); deferred.set(key, fn); } // Last seen, last replayed.
+        later();
+      }
     } finally { depth--; }
   };
   function active(asked = false): boolean {
@@ -216,8 +221,8 @@ export function registerSessionRuntimeHooks(options: Options) {
     closed = false;
     ready = false;
     unsaved = false;
-    deferred = [];
-    outage = known = connect = undefined;
+    deferred.clear();
+    outage = known = connect = changedTasks = undefined;
     if (!validSession(id)) throw new Error("Invalid Pi session identity");
     options.setContext(ctx);
     local = options.open(id);
@@ -252,7 +257,7 @@ export function registerSessionRuntimeHooks(options: Options) {
       freeze() {
         ready = false;
         unsaved = false;
-        deferred = [];
+        deferred.clear();
         known = connect = undefined;
         triggers.stop();
         monitors.detach();
@@ -307,7 +312,11 @@ export function registerSessionRuntimeHooks(options: Options) {
   pi.events.on("todo:changed", (data: unknown) => {
     const change = data as { v?: number; sessionId?: string; tasks?: unknown };
     if (change?.v !== 1 || change.sessionId !== sessionId) return;
-    guard(() => { if (current()) notices.changed(change.tasks); }, true);
+    changedTasks = change.tasks ?? changedTasks;
+    guard(() => {
+      if (current()) notices.changed(changedTasks);
+      changedTasks = undefined;
+    }, "todo:changed");
   });
   pi.on("session_start", start);
   pi.on("turn_start", (_event, ctx) => guard(() => {
@@ -355,7 +364,7 @@ export function registerSessionRuntimeHooks(options: Options) {
         // Not known to be ours, so nothing is stopped. The last saved state
         // stands, as after a sudden exit.
         keep = true;
-        if (unsaved || deferred.length || monitors.list().some(monitor => monitor.status === "running")) options.problem("The monitor database did not answer at the end of this session. Its running commands were left alone; open the session again to pick them up.");
+        if (unsaved || deferred.size || monitors.list().some(monitor => monitor.status === "running")) options.problem("The monitor database did not answer at the end of this session. Its running commands were left alone; open the session again to pick them up.");
         throw error;
       }
     });

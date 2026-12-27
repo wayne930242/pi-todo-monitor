@@ -86,7 +86,7 @@ export class TriggerSystem {
       this.guard(() => {
         if (entry.trigger.type === "hybrid") this.handleHybridFire(entry);
         else this.fireLoop(entry, data);
-      }, true);
+      }, `loop:${entry.id}`);
     });
 
     subs.set(entry.id, unsub);
@@ -105,6 +105,10 @@ export class TriggerSystem {
 
     const remaining = debounceMs - (now - last);
     if (remaining <= 0) {
+      // Also ends a debounce whose own timer came during an outage.
+      clearTimeout(this.hybridTimers.get(entry.id));
+      this.hybridTimers.delete(entry.id);
+      this.pending.delete(entry.id);
       this.fireLoop(entry);
       return;
     }
@@ -119,7 +123,7 @@ export class TriggerSystem {
       this.hybridTimers.delete(entry.id);
       this.pending.delete(entry.id);
       this.fireLoop(entry);
-    }, true), Math.max(0, due - Date.now()));
+    }, `loop:${entry.id}`), Math.max(0, due - Date.now()));
     timer.unref();
 
     this.hybridTimers.set(entry.id, timer);

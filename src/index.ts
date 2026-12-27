@@ -38,7 +38,7 @@ export default function (pi: ExtensionAPI) {
       return true;
     } catch (error) { if (!isStaleExtensionContextError(error)) throw error; return false; }
   }
-  function guard(fn: () => void, keep?: boolean) { runtime.guard(fn, keep); }
+  function guard(fn: () => void, key?: string) { runtime.guard(fn, key); }
   function checkpoint(asked?: boolean) { return runtime.checkpoint(asked); }
   function writable() { return runtime.writable(); }
   function mayFire() { return current() && writable(); }
@@ -200,7 +200,7 @@ export default function (pi: ExtensionAPI) {
     getStore: (asked?: boolean) => { owned(asked); return store; },
     getMonitorManager: (asked?: boolean) => { owned(asked); return monitors; },
     // The loop exists already: its first wake waits for the database, the tool does not fail.
-    getTriggerSystem: () => triggers, onDynamicLoopActivated: (entry: LoopEntry) => guard(() => onLoopFire(entry), true), onLoopStopped: notices.discardLoop,
+    getTriggerSystem: () => triggers, onDynamicLoopActivated: (entry: LoopEntry) => guard(() => onLoopFire(entry), `loop:${entry.id}`), onLoopStopped: notices.discardLoop,
     onMonitorStopping: notices.discardMonitorSignals,
   };
   registerMonitorsCommand(shared);
