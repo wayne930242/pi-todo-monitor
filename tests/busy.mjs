@@ -30,7 +30,7 @@ const beats = [];
 const realInterval = globalThis.setInterval;
 globalThis.setInterval = (fn, ms, ...rest) => { if (ms === 30_000) beats.push(fn); return realInterval(fn, ms, ...rest); };
 
-const { child, claim, createJob, createLoop, home, jobPath, make, source, store, tick, until, waitToken } = await import('./harness.mjs');
+const { child, claim, createJob, createLoop, file, home, jobPath, make, source, store, tick, until, waitToken } = await import('./harness.mjs');
 const database = join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite');
 const PLAIN = /database (is|has been) busy|did not answer/i;
 const held = new Set();
@@ -245,6 +245,30 @@ test('an event during a reload that cannot open the database is kept', { timeout
   release();
   await exactly(b, 1);
   assert.match(b.messages[0].content, /event after reload/);
+});
+
+test('a rotation outlasts a lock of a few seconds; past that the source says how to undo it', { timeout: 60000 }, async t => {
+  for (const lasting of [false, true]) {
+    const a = await make(), to = randomUUID();
+    closing(t, a);
+    await createLoop(a, 'rotated');
+    const { transferId } = a.transfer('prepare', { mode: 'rotate' });
+    const release = hold();
+    if (!lasting) setTimeout(release, 4000);
+    await a.shutdown({ reason: 'new', targetSessionFile: file(to) });
+    release();
+    const b = await make(to, { start: { reason: 'new', previousSessionFile: file(a.id) } });
+    closing(t, b);
+    assert.equal(b.transfer('claim', { mode: 'rotate', from: a.id, to, transferId }).ok, !lasting);
+    if (!lasting) { assert.deepEqual(a.notes, []); continue; }
+    assert.match(a.notes.join(), /reopen/i);
+    assert.match(a.notes.join(), /abort/i);
+    const again = await make(a.id);
+    closing(t, again);
+    assert.equal(again.transfer('abort', { mode: 'rotate', transferId }).ok, true);
+    again.events.emit('ready');
+    await exactly(again, 1);
+  }
 });
 
 test('an event caught by the lock is part of the next transfer', async t => {

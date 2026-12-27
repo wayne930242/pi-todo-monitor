@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import type { JobManager } from "../jobs/manager.ts";
 import type { CronScheduler } from "../scheduler.ts";
 import type { LoopStore } from "../store.ts";
@@ -32,6 +32,7 @@ export type Guard = (fn: () => void, key?: string) => void;
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 5_000;
 const TELL_AFTER_MS = 60_000;
+const BIND_FOR_MS = 8_000;
 
 /** The lifecycle hook is the only authority for the session identity. No bus
  * message supplies a file path, executable code, or a runtime generation. */
@@ -366,6 +367,19 @@ export function registerSessionRuntimeHooks(options: Options) {
       local?.scheduler.pump(Date.now());
     });
   });
+  /** Name the successor of a rotation. Without that its claim is refused, so
+   * this keeps trying for a few seconds, in short waits that let pi draw. */
+  async function bind(event: SessionShutdownEvent) {
+    const end = performance.now() + BIND_FOR_MS;
+    for (;;) {
+      try { custody?.bind(event); return; } catch (error) {
+        if (!(error instanceof CustodyUnavailable)) { fault(error); break; }
+        if (performance.now() >= end) break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    options.problem("The monitor database did not answer, so the new session cannot take over the monitors, loops and wakes of this one. They are kept: reopen this session and abort its monitor transfer to get them back.");
+  }
   pi.on("session_shutdown", async event => {
     if (closed) return;
     let stop = false, keep = false;
@@ -390,7 +404,7 @@ export function registerSessionRuntimeHooks(options: Options) {
     retry = undefined;
     local?.triggers.stop();
     try {
-      reply(() => custody?.bind(event));
+      await bind(event);
       if (keep) monitors.detach();
       else if (stop) {
         notices.reconcile();

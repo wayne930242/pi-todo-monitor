@@ -311,7 +311,7 @@ export class Custody {
   }
   bind(event: SessionShutdownEvent) {
     if (this.closed || !this.frozen || event.reason !== "new" || !event.targetSessionFile) return;
-    this.sql(true, () => this.current() && this.atomic(() => {
+    this.sql(false, () => this.current() && this.atomic(() => {
       const offer = this.offer();
       if (offer?.mode === "rotate" && offer.phase === "offered" && !offer.targetFile) {
         this.put(this.local.id, { ...offer, targetFile: event.targetSessionFile });
