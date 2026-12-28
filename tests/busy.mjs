@@ -233,6 +233,18 @@ test('events of one loop held during the lock are replayed as one fire', async t
   assert.deepEqual(store(a.id).list().map(loop => loop.fireCount), [1, 1]);
 });
 
+test('a loop that listens to loop:fire stops at its limit', async t => {
+  const a = await make();
+  closing(t, a);
+  await a.tool('LoopCreate', { trigger: 'loop:fire', prompt: 'echo', recurring: true, maxFires: 3 });
+  await a.tool('LoopCreate', { trigger: 'ready', prompt: 'starter', recurring: true });
+  let fires = 0;
+  a.events.on('loop:fire', () => { fires++; });
+  a.events.emit('ready');
+  assert.equal(fires, 4);
+  await until(() => store(a.id).list().length === 1);
+});
+
 test('an event during a reload that cannot open the database is kept', { timeout: 60000 }, async t => {
   const a = await make();
   closing(t, a);

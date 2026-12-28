@@ -155,8 +155,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
     }
+    const last = atMaxFires(delivered) && !delivered.readOnly;
+    if (last) triggers.remove(delivered.id); // before the event: the loop may listen to loop:fire
     emitLoopFire(delivered, monitor, dueAt);
-    if (atMaxFires(delivered) && !delivered.readOnly) { triggers.remove(delivered.id); afterSave(() => { store.delete(delivered.id); widget.update(); }); }
+    if (last) { afterSave(() => { store.delete(delivered.id); widget.update(); }); }
   }
   const runtime = registerSessionRuntimeHooks({
     pi, monitors, notices, current, problem,
