@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - `pi-todo-monitor/api` exports `pendingMonitorWakes(sessionId)`: which monitors of a session that ended without a quit are finished while their `onDone` or `onSignal` wake still waits.
   It only reads, and answers `"unknown"` when a record is locked or damaged.
