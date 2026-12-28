@@ -64,7 +64,7 @@ test("npm archive exposes a reloadable Pi extension and compiled Node exports", 
 
   // Stop Node and TypeScript from resolving the checkout's package self-reference.
   writeFileSync(join(sandbox, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  for (const file of ["consumer.mts", "extension.mjs", "harness.mjs", "runtime.mjs", "busy.mjs"]) copyFileSync(join("tests", file), join(sandbox, file));
+  for (const file of ["consumer.mts", "extension.mjs", "harness.mjs", "runtime.mjs", "busy.mjs", "tool-budget.mjs"]) copyFileSync(join("tests", file), join(sandbox, file));
   const options = { cwd: sandbox, stdio: "inherit", env: { ...process.env, HOME: sandbox, USERPROFILE: sandbox } };
   execFileSync("tsc", ["--ignoreConfig", "--noEmit", "--strict", "--module", "nodenext", "--resolveJsonModule", "--types", "node", "consumer.mts"], options);
   execFileSync(process.execPath, ["consumer.mts"], options);
@@ -72,5 +72,5 @@ test("npm archive exposes a reloadable Pi extension and compiled Node exports", 
   execFileSync(process.execPath, ["extension.mjs"], options);
   // A nested node --test otherwise detects the parent runner and skips its own suite.
   delete options.env.NODE_TEST_CONTEXT;
-  execFileSync(process.execPath, ["--test", "runtime.mjs", "busy.mjs"], options);
+  execFileSync(process.execPath, ["--test", "runtime.mjs", "busy.mjs", "tool-budget.mjs"], options);
 });

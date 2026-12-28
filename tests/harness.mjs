@@ -44,11 +44,15 @@ export async function make(id = randomUUID(), options = {}) {
     sessionManager: { getSessionId: () => id, getSessionFile: () => file(id), getEntries: () => entries, getBranch: () => entries },
     isIdle: () => !options.busy, hasPendingMessages: () => false,
   };
+  let active = [];
   extension({
-    events, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); }, getAllTools() { return []; },
+    events, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); if (!tool.exposure) active.push(tool.name); },
+    getAllTools() { return [...tools.values(), ...(options.search ? [{ name: 'tool_search', reachesTools: () => 'all' }] : [])]; },
+    getActiveTools: () => active, setActiveTools(names) { options.onSelect?.(names); active = names; },
     on(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
     sendMessage(message) {
       if (options.failSend) throw new Error('delivery refused');
+      options.onSend?.(message, active);
       messages.push(message);
       if (!options.uncommitted) entries.push({ type: 'custom_message', ...message });
     },
@@ -67,7 +71,7 @@ export async function make(id = randomUUID(), options = {}) {
   await hook('session_start', options.start ?? { reason: 'startup' });
   if (options.busy) await hook('agent_start');
   return {
-    id, waits, messages, notes, events, hook,
+    id, waits, messages, notes, events, hook, tools, active: () => active,
     async tool(name, args = {}) { return (await tools.get(name).execute('test', args, undefined, undefined, ctx)).content[0].text; },
     changed(tasks) { events.emit('todo:changed', { v: 1, sessionId: id, tasks }); },
     async settle() { options.busy = false; await hook('agent_settled'); await tick(); },
