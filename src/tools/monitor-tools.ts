@@ -208,16 +208,15 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
 
   pi.registerTool({
     name: "MonitorUpdate",
-    exposure: "deferred",
     label: "MonitorUpdate",
     renderCall: renderToolCall("Monitor", (args) => `update · #${String(toolArg(args, "monitorId") ?? "?")}`),
     renderResult: renderToolResult,
-    description: "Set trustworthy structured progress for a running monitor that cannot emit JSONL. This renews its inactivity timeout. Pass monitorId and current/total or message. Do not use it for raw output or polling; use MonitorList.",
+    description: "Renew a silent job's timeout with verified progress: current/total or message. Poll with MonitorList.",
     parameters: Type.Object({
-      monitorId: Type.String({ description: "Monitor ID to update" }),
-      current: Type.Optional(Type.Number({ description: "Completed work units" })),
-      total: Type.Optional(Type.Number({ description: "Total work units" })),
-      message: Type.Optional(Type.String({ description: "Short progress status" })),
+      monitorId: Type.String(),
+      current: Type.Optional(Type.Number()),
+      total: Type.Optional(Type.Number()),
+      message: Type.Optional(Type.String()),
     }, { additionalProperties: false, minProperties: 2 }),
     execute(_toolCallId, params) {
       const entry = getMonitorManager().updateProgress(params.monitorId, {

@@ -218,7 +218,10 @@ export function registerSessionRuntimeHooks(options: Options) {
       const entry = store.get(notice.loopId);
       if (entry?.waitId && notice.waitIds?.includes(entry.waitId)) store.delete(entry.id);
     }
-    if (store.list().some(entry => entry.trigger.type === "dynamic")) enableUpdates(pi, true);
+    if (store.list().some(entry => entry.trigger.type === "dynamic")) {
+      // A failed declaration must not freeze custody. The next turn and wake both retry it.
+      try { enableUpdates(pi, true); } catch (error) { fault(error); }
+    }
     triggers.start(saved?.clean ? undefined : saved?.clocks, saved?.debounce);
     if (saved) {
       checkpoint();

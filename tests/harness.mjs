@@ -48,7 +48,7 @@ export async function make(id = randomUUID(), options = {}) {
   extension({
     events, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); if (!tool.exposure) active.push(tool.name); },
     getAllTools() { return [...tools.values(), ...(options.search ? [{ name: 'tool_search', reachesTools: () => 'all' }] : [])]; },
-    getActiveTools: () => active, setActiveTools(names) { active = names; },
+    getActiveTools: () => active, setActiveTools(names) { options.onSelect?.(names); active = names; },
     on(name, fn) { hooks.set(name, [...(hooks.get(name) ?? []), fn]); },
     sendMessage(message) {
       if (options.failSend) throw new Error('delivery refused');
