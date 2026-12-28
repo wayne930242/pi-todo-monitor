@@ -15,14 +15,21 @@ Only the current session runtime can change its work or send a wake.
 A replacement runtime for the same session supersedes the old runtime.
 Use one local filesystem and one Pi writer per session file.
 
-All sessions of a user share the custody database, `custody.sqlite`, in write-ahead log mode.
+All sessions of a user share the custody database, `custody.sqlite`.
+The first session with a suitable SQLite switches it to write-ahead log mode: 3.51.3 or later, 3.50.7 or later in 3.50, or 3.44.6 or later in 3.44.
+Other versions can corrupt a file in that mode, so they leave it as it is.
 When the database is busy or fails, the session cannot tell whether it still owns its work, so it sends nothing and uses up no loop.
 Timers and event handlers wait at most 100 ms per statement, then retry after 250 ms, doubling to every five seconds.
-Events that arrive meanwhile are kept in memory and replayed in order.
+Each loop keeps the latest event that arrives meanwhile and fires once for it afterwards, which counts once toward `maxFires`.
 Tools, commands, transfer requests and session start or end wait up to three seconds per statement.
 After about a minute the session shows one error message.
+A damaged file is reported at once; replacing it loses the pending wakes and the tracking of running commands.
 If the database does not answer when a session ends, its commands keep running and the next start of that session picks them up.
 Events still held only in memory at that point are lost.
+If a session reloads during an outage before anything of it was ever saved, its event loops are retired and must be created again.
+If one session is open in two pi processes and the older one could not reach the database until now, the older one takes over the session's work.
+A rotation tries for about eight seconds at shutdown to name its successor.
+If it cannot, the claim is refused: reopen the source session and send `abort` with the transfer ID.
 
 ## Transfer and recovery
 

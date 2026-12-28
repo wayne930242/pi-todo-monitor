@@ -4,10 +4,14 @@
 
 - A busy, failing or full monitor database no longer ends pi.
   Timers and event handlers skip that turn and try again, less often while the problem lasts. Wakes that come due meanwhile arrive once, after the database answers.
-- After about a minute without the database, the session says so once.
+  Several events for the same loop during that time count as one fire.
+- After about a minute without the database, the session says so once. A damaged database file is reported at once, with what to do.
 - Tools and transfers wait up to three seconds for the database and then fail with a plain message. `MonitorCreate` does not start its command in that case.
-- The database now uses SQLite's write-ahead log, so sessions that read no longer block the one that writes. Sessions on 0.2.0 or 0.3.0 can keep using the same file.
+- The database now uses SQLite's write-ahead log, so sessions that read no longer block the one that writes.
+  This needs a SQLite without the WAL-reset fault (3.51.3 or later, 3.50.7 or later in 3.50, 3.44.6 or later in 3.44); with an older one the file stays as it is.
+  Sessions on 0.2.0 or 0.3.0 can keep using the same file.
 - If pi quits while the database does not answer, running commands are left alone, and the next start of that session picks them up.
+- A rotation keeps trying for about eight seconds to name its successor. If that fails, the old session says how to get its work back.
 
 ## 0.3.0
 
