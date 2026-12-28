@@ -271,6 +271,29 @@ test('a rotation outlasts a lock of a few seconds; past that the source says how
   }
 });
 
+for (const [code, text] of [[11, 'database disk image is malformed'], [26, 'file is not a database']]) {
+  test(`${text}: said at once, and not as busy`, async t => {
+    const a = await make();
+    closing(t, a);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    failing = { error: [5, 'database is locked'] };
+    await assert.rejects(a.tool('MonitorList'), PLAIN);
+    t.mock.timers.setTime(Date.now() + 61_000);
+    await assert.rejects(a.tool('MonitorList'), PLAIN);
+    assert.equal(a.notes.length, 1, 'said as busy first');
+    a.notes.length = 0;
+    failing = { error: [code, text] };
+    await assert.rejects(a.tool('MonitorList'), /damaged/);
+    assert.equal(a.notes.length, 1);
+    await delay(600);
+    assert.equal(a.notes.length, 1);
+    const answer = await a.tool('MonitorList').catch(error => error.message);
+    for (const said of [a.notes[0], answer]) {
+      assert.match(said, /damaged/); assert.doesNotMatch(said, /busy|try again in a moment/);
+    }
+  });
+}
+
 test('an event caught by the lock is part of the next transfer', async t => {
   const a = await make(undefined, { busy: true }), b = await make();
   closing(t, a, b);

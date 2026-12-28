@@ -4,7 +4,7 @@ import type { CronScheduler } from "../scheduler.ts";
 import type { LoopStore } from "../store.ts";
 import type { TriggerSystem } from "../trigger-system.ts";
 import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.ts";
-import { Custody, CustodyUnavailable, refuseBusy, validSession, type Work } from "./custody.ts";
+import { Custody, CustodyUnavailable, refuseUnavailable, validSession, type Work } from "./custody.ts";
 import type { NotificationRuntime } from "./notification-runtime.ts";
 import { isReadOnlyWakeGuardAvailable } from "./read-only-guard-runtime.ts";
 import { isStaleExtensionContextError } from "./stale-context.ts";
@@ -47,7 +47,7 @@ export function registerSessionRuntimeHooks(options: Options) {
   let ready = false;
   /** Opens the custody record; stays set until the database has let it. */
   let connect: ((asked: boolean) => void) | undefined;
-  let outage: { since: number; until: number; delay: number; told: boolean } | undefined;
+  let outage: { since: number; until: number; delay: number; told: boolean; error: CustodyUnavailable } | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   /** Memory is ahead of the database. Nothing is sent or used up until it is not. */
   let unsaved = false;
@@ -73,17 +73,17 @@ export function registerSessionRuntimeHooks(options: Options) {
   /** The only way to the database: a tick backs off, an asked call does not. */
   function ask<T>(waits: boolean, fn: (asked: boolean) => T): T {
     const asked = waits || patient;
+    if (!asked && outage && performance.now() < outage.until) { later(); throw outage.error; }
     try {
-      if (!asked && outage && performance.now() < outage.until) throw new CustodyUnavailable();
       return fn(asked);
     } catch (error) {
       if (!(error instanceof CustodyUnavailable)) throw error;
-      if (error.cause) {
+      if (error !== outage?.error) {
         const delay = Math.min(RETRY_MAX_MS, outage ? outage.delay * 2 : RETRY_MIN_MS);
-        outage = { since: outage?.since ?? Date.now(), told: outage?.told ?? false, delay, until: performance.now() + delay };
-        if (!outage.told && Date.now() - outage.since >= TELL_AFTER_MS) {
+        outage = { since: outage?.since ?? Date.now(), told: !!outage?.told && error.damaged === outage.error.damaged, delay, until: performance.now() + delay, error };
+        if (!outage.told && (error.damaged || Date.now() - outage.since >= TELL_AFTER_MS)) {
           outage.told = true;
-          options.problem("The monitor database has been busy or unusable for a minute (~/.pi/loops/monitor-v1). Monitors and loops of this session wait for it; running commands go on. No wake is lost.");
+          options.problem(error.damaged ? error.message : "The monitor database has been busy or unusable for a minute (~/.pi/loops/monitor-v1). Monitors and loops of this session wait for it; running commands go on. No wake is lost.");
         }
       }
       later();
@@ -130,7 +130,7 @@ export function registerSessionRuntimeHooks(options: Options) {
     if (closed) return false;
     if (!sessionId) return true;
     if (asked) settle(true);
-    if (connect) throw new CustodyUnavailable();
+    if (connect) throw outage?.error ?? new CustodyUnavailable();
     if (!ready || !custody) return false;
     const now = answers();
     if (now.mine === undefined) {
@@ -318,7 +318,10 @@ export function registerSessionRuntimeHooks(options: Options) {
   }
   pi.events.on("todo-monitor:transfer", raw => reply(() => {
     if (closed || !sessionId || identity?.() !== sessionId) return;
-    try { settle(true); } catch (error) { refuseBusy(raw, sessionId); throw error; }
+    try { settle(true); } catch (error) {
+      if (error instanceof CustodyUnavailable) refuseUnavailable(raw, sessionId, error);
+      throw error;
+    }
     custody?.answer(raw, resume);
     if (custody?.uncleared) { unsaved = true; later(); }
   }));

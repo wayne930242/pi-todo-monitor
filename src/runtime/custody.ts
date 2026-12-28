@@ -64,9 +64,16 @@ interface Host {
 /** SQLite could not answer, for whatever reason: ownership is not known now.
  * It is never read as "not ours", and never as "ours". */
 export class CustodyUnavailable extends Error {
+  /** SQLITE_CORRUPT or SQLITE_NOTADB: waiting does not help. */
+  readonly damaged: boolean;
   constructor(cause?: unknown) {
-    super("The monitor database is busy or cannot be used right now. Nothing was started or changed; try again in a moment.", { cause });
+    const code = (cause as { errcode?: number } | undefined)?.errcode ?? 0;
+    const damaged = [11, 26].includes(code & 0xff);
+    super(damaged
+      ? `The monitor database is damaged: ${join(root, "custody.sqlite")}. Nothing was started or changed. Close every pi session, move that file and its -wal and -shm files away, and start pi again; it makes a new one.`
+      : "The monitor database is busy or cannot be used right now. Nothing was started or changed; try again in a moment.", { cause });
     this.name = "CustodyUnavailable";
+    this.damaged = damaged;
   }
 }
 // Pi cannot draw or read keys during the wait, so only a caller that asked
@@ -80,9 +87,9 @@ export function validSession(id: unknown): id is string {
 }
 
 /** Reply for a request to this session that the database cannot decide now. */
-export function refuseBusy(raw: unknown, id: string) {
+export function refuseUnavailable(raw: unknown, id: string, { message }: CustodyUnavailable) {
   const q = raw as Request;
-  if (addressed(q, id)) q.out = refused(new CustodyUnavailable().message);
+  if (addressed(q, id)) q.out = refused(message);
 }
 function addressed(q: Request, id: string) {
   return q?.v === 1 && q.out === undefined && (q.op === "claim" ? q.to : q.from) === id;
@@ -286,7 +293,7 @@ export class Custody {
       if (!this.sql(true, () => this.current())) return;
     } catch (error) {
       if (!(error instanceof CustodyUnavailable)) throw error;
-      refuseBusy(raw, this.local.id); return;
+      refuseUnavailable(raw, this.local.id, error); return;
     }
     if (this.changing || !validSession(q.from) || (q.to !== undefined && !validSession(q.to)) || q.to === q.from ||
       (q.mode !== "handover" && q.mode !== "rotate") || (q.transferId !== undefined && (typeof q.transferId !== "string" || !UUID.test(q.transferId)))) {
