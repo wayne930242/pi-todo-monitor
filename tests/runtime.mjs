@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -723,6 +724,7 @@ const waitsFor = (name, then = '') => `n=0; while [ ! -e '${home}/${name}' ] && 
 const letEnd = name => writeFileSync(join(home, name), '');
 const jobState = wait => join(jobPath(wait), 'state');
 const over = wait => until(() => JSON.parse(readFileSync(jobState(wait))).entry.status !== 'running');
+/** Without `-wal` and `-shm`: SQLite touches both for any reader. */
 const everyFile = () => Object.fromEntries(readdirSync(join(home, '.pi', 'loops'), { recursive: true, withFileTypes: true })
   .filter(f => f.isFile() && !/-(?:wal|shm)$/.test(f.name)).map(f => join(f.parentPath, f.name)).sort().map(path => [path, `${statSync(path).mtimeMs} ${readFileSync(path).toString('base64')}`]));
 
@@ -790,6 +792,17 @@ test('a wake in the outbox counts until the transcript holds it; a clean quit an
   const [found, ...more] = pendingMonitorWakes(a.id);
   assert.deepEqual(more, []);
   assert.equal(found.waitId, wait); assert.equal(found.ended, 'completed'); assert.equal(found.exitCode, 0); assert.equal(found.description, 'short job');
+  // pi died after it wrote the wake down and before the record was saved: the record still lists it.
+  const db = new DatabaseSync(join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite'), { readOnly: true });
+  const { noticeId } = JSON.parse(db.prepare('SELECT work FROM owners WHERE id=?').get(a.id).work).notifications.pending[0];
+  db.close();
+  assert.ok(noticeId);
+  const transcript = (...noticeIds) => writeFileSync(file(a.id), ['{"type":"session"}', JSON.stringify({ type: 'custom_message', customType: 'pi-loop-monitor', details: { noticeIds } }), JSON.stringify({ type: 'message', text: 'x'.repeat(3_000_000) })].join('\n') + '\n');
+  transcript(randomUUID());
+  assert.deepEqual(pendingMonitorWakes(a.id), [found], 'another wake was written down');
+  transcript(randomUUID(), noticeId);
+  assert.deepEqual(pendingMonitorWakes(a.id), []);
+  writeFileSync(file(a.id), '{"type":"session"}\n');
   assert.equal(a.transfer('prepare', { to: randomUUID() }).ok, true);
   assert.deepEqual(pendingMonitorWakes(a.id), []);
   const b = await make(undefined, { busy: true });

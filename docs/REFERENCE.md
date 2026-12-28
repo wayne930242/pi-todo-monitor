@@ -147,6 +147,7 @@ Running monitors and monitors stopped by hand are left out.
 
 The call waits at most 200 ms for a lock.
 It takes no ownership and changes no record; the next start of the session delivers the wake as usual.
+SQLite itself may still create or update `custody.sqlite-shm` and an empty `custody.sqlite-wal` beside the database, as for any reader of its write-ahead log.
 `lost` rests on one look at the heartbeat, and a runner can miss it for some seconds after the machine sleeps.
 Act on `lost` only when a second call a minute later returns it again.
 
