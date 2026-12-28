@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- With `tool_search`, pi loads `LoopUpdate` on request or when a dynamic loop starts, resumes or wakes.
+  `MonitorUpdate` stays available from the start so the agent can renew a silent job’s timeout as it makes progress.
+
 ## 0.3.1
 
 - A busy, failing or full monitor database no longer ends pi.
