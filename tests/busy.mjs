@@ -30,7 +30,7 @@ const beats = [];
 const realInterval = globalThis.setInterval;
 globalThis.setInterval = (fn, ms, ...rest) => { if (ms === 30_000) beats.push(fn); return realInterval(fn, ms, ...rest); };
 
-const { child, claim, createJob, createLoop, file, home, jobPath, make, source, store, tick, until, waitToken } = await import('./harness.mjs');
+const { child, claim, createJob, createLoop, file, home, jobPath, make, pendingMonitorWakes, source, store, tick, until, waitToken } = await import('./harness.mjs');
 const database = join(home, '.pi', 'loops', 'monitor-v1', 'custody.sqlite');
 const PLAIN = /database (is|has been) busy|did not answer/i;
 const held = new Set();
@@ -120,6 +120,26 @@ test('ticks give up fast, back off, and a monitor that finished during the lock 
   assert.ok(worst < 1000, `one tick blocked pi for ${worst} ms`);
   assert.ok(stalled < 1500, `ticks blocked pi for ${stalled} of 2500 ms`);
   assert.deepEqual(a.notes, [], 'a short stall says nothing');
+});
+
+test('a look from outside waits for no lock and answers unknown on every fault', async t => {
+  const a = await make(undefined, { busy: true });
+  closing(t, a);
+  await createJob(a, { onDone: 'not read yet' });
+  await until(() => saved(a.id).notifications.pending.length > 0);
+  writeFileSync(file(a.id), '{}\n');
+  assert.equal(pendingMonitorWakes(a.id).length, 1);
+  const release = hold(), began = performance.now();
+  assert.equal(pendingMonitorWakes(a.id), 'unknown');
+  const took = performance.now() - began;
+  release();
+  assert.ok(took < 1000, `it waited ${took} ms`);
+  for (const error of [[11, 'malformed'], [13, 'full'], [26, 'not a database']]) {
+    failing = { error };
+    assert.equal(pendingMonitorWakes(a.id), 'unknown', error[1]);
+  }
+  failing = undefined;
+  assert.equal(pendingMonitorWakes(a.id).length, 1);
 });
 
 test('the heartbeat, a due schedule, an event and an ending turn survive the lock; each fires once after it', async t => {

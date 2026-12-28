@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LoopStore, resolveLoopStorePath, type LoopEntry } from "pi-todo-monitor/api";
+import { LoopStore, pendingMonitorWakes, resolveLoopStorePath, type LoopEntry, type PendingMonitorWake } from "pi-todo-monitor/api";
 export type {
   DynamicLoopState, LoopExpiredPayload, LoopExpiryDisposition, LoopExpiryReason, LoopExpirySource,
   LoopFireOrigin, LoopPauseKind, LoopPauseRecord, LoopStatus, MonitorEntry, MonitorOutcome, MonitorProgress, Trigger,
@@ -30,3 +30,5 @@ assert.equal(store.get("7")?.fireCount, 1);
 assert.equal(store.get("7")?.readOnly, true);
 assert.equal(store.create({ type: "event", source: "build:done" }, "Inspect result", { recurring: false }).id, "8");
 assert.deepEqual(new LoopStore(path).list().map(({ id }) => id), ["7", "8"]);
+const owed: PendingMonitorWake[] | "unknown" = pendingMonitorWakes("previous-session");
+assert.deepEqual(owed, []);

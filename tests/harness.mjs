@@ -15,7 +15,7 @@ process.env.HOME = process.env.USERPROFILE = home;
 if (!child) after(() => rmSync(home, { recursive: true, force: true }));
 export const source = process.execArgv.includes('--experimental-transform-types');
 const { default: extension } = await import(source ? '../src/index.ts' : 'pi-todo-monitor');
-export const { LoopStore, resolveLoopStorePath } = await import(source ? '../src/api.ts' : 'pi-todo-monitor/api');
+export const { LoopStore, pendingMonitorWakes, resolveLoopStorePath } = await import(source ? '../src/api.ts' : 'pi-todo-monitor/api');
 export const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
 export const waitToken = (text, kind) => {
   const match = text.match(new RegExp(`${kind}:${uuid}`));

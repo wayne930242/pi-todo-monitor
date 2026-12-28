@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { child, claim, createJob, createLoop, file, home, jobPath, make, resolveLoopStorePath, savedOffer, source, store, tick, until, uuid, waitToken, watch } from './harness.mjs';
+import { child, claim, createJob, createLoop, file, home, jobPath, make, pendingMonitorWakes, resolveLoopStorePath, savedOffer, source, store, tick, until, uuid, waitToken, watch } from './harness.mjs';
 
 const gate = `node -e 'const fs=require("node:fs");fs.appendFileSync("${home}/runs", "x");const t=setInterval(()=>{if(fs.existsSync("${home}/go")){clearInterval(t);console.log("all done")}},25);setTimeout(()=>process.exit(1),9000).unref()'`;
+if (process.argv[2] === '--dies') {
+  const a = await make(process.argv[3], { busy: true });
+  const said = [];
+  for (const job of JSON.parse(process.argv[4])) said.push(await createJob(a, job));
+  writeFileSync(join(home, `died-${a.id}`), JSON.stringify(said));
+  process.kill(process.pid, 'SIGKILL');
+}
 if (child) {
   const a = await make(process.argv[3], { busy: true });
   const output = await createJob(a, { command: gate, onDone: 'finish once' });
@@ -702,4 +709,108 @@ test('starting a command wakes nobody: the tool already answered', async t => {
   assert.match(output, /^Monitor #1 started/);
   await a.settle();
   assert.deepEqual(a.messages, []);
+});
+
+/** A pi that is killed with these monitors running, and what is left of it. */
+function killed(...jobs) {
+  const id = randomUUID();
+  const { signal } = spawnSync(process.execPath, [...(source ? ['--experimental-transform-types'] : []), fileURLToPath(import.meta.url), '--dies', id, JSON.stringify(jobs)], { env: process.env, timeout: 15000 });
+  assert.equal(signal, 'SIGKILL');
+  return { id, waits: JSON.parse(readFileSync(join(home, `died-${id}`))).map(text => waitToken(text, 'monitor')) };
+}
+/** Runs until the test lets it end. It gives up by itself, so that nothing is left behind. */
+const waitsFor = (name, then = '') => `n=0; while [ ! -e '${home}/${name}' ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; ${then}`;
+const letEnd = name => writeFileSync(join(home, name), '');
+const jobState = wait => join(jobPath(wait), 'state');
+const over = wait => until(() => JSON.parse(readFileSync(jobState(wait))).entry.status !== 'running');
+const everyFile = () => Object.fromEntries(readdirSync(join(home, '.pi', 'loops'), { recursive: true, withFileTypes: true })
+  .filter(f => f.isFile() && !/-(?:wal|shm)$/.test(f.name)).map(f => join(f.parentPath, f.name)).sort().map(path => [path, `${statSync(path).mtimeMs} ${readFileSync(path).toString('base64')}`]));
+
+test('after a kill the result of a finished monitor is found from outside, which changes nothing; the reopened session gets it once', async t => {
+  const { id, waits: [wait] } = killed({ command: waitsFor('end-1', 'exit 3'), onDone: 'read the result', description: 'unit tests' });
+  assert.deepEqual(pendingMonitorWakes(id), [], 'it still runs');
+  const began = Date.now();
+  letEnd('end-1');
+  await over(wait);
+  const before = everyFile(), found = pendingMonitorWakes(id);
+  assert.deepEqual(everyFile(), before, 'the look writes nothing');
+  assert.equal(found.length, 1);
+  const { at, ...rest } = found[0];
+  assert.deepEqual(rest, { waitId: wait, monitorId: '1', description: 'unit tests', ended: 'error', exitCode: 3 });
+  assert.ok(at >= began && at <= Date.now());
+  assert.deepEqual(pendingMonitorWakes(id), found, 'no lease was taken and no wake used up');
+
+  writeFileSync(file(id), '{"type":"session"}\n');
+  const entries = [], a = await make(id, { entries });
+  t.after(() => a.shutdown());
+  await until(() => a.messages.length > 0);
+  await a.settle(); await a.settle(); await delay(400);
+  assert.equal(a.messages.length, 1);
+  assert.match(a.messages[0].content, /read the result[\s\S]*exitCode=3/);
+  // The record can still list a wake that pi has already written down. The transcript decides.
+  writeFileSync(file(id), ['{"type":"session"}', ...entries.map(e => JSON.stringify(e)), JSON.stringify({ type: 'message', text: 'x'.repeat(3_000_000) })].join('\n') + '\n');
+  assert.deepEqual(pendingMonitorWakes(id), []);
+});
+
+test('a killed runner reads as lost once its heartbeat is a minute old', { skip: process.platform === 'win32' }, async () => {
+  const pid = name => Number(readFileSync(join(home, name), 'utf8'));
+  // The shell is the leader of its own group, and the runner is its parent.
+  const command = name => `echo $PPID > '${home}/${name}-runner'; echo $$ > '${home}/${name}-shell'; ${waitsFor('never')}`;
+  const { id, waits } = killed({ command: command('a'), onDone: 'after a' }, { command: command('b'), onSignal: 'after b', timeout: 60_000 }, { command: command('c'), timeout: 60_000 });
+  for (const name of ['a', 'b', 'c']) {
+    await until(() => existsSync(join(home, `${name}-shell`)) && pid(`${name}-shell`) > 0);
+    process.kill(pid(`${name}-runner`), 'SIGKILL');
+    process.kill(-pid(`${name}-shell`), 'SIGKILL');
+  }
+  assert.deepEqual(pendingMonitorWakes(id), [], 'a fresh heartbeat may still be followed by another');
+  const old = Math.floor(Date.now() / 1000) - 120;
+  for (const wait of waits) utimesSync(jobState(wait), old, old);
+  assert.deepEqual(pendingMonitorWakes(id), [
+    { waitId: waits[0], monitorId: '1', ended: 'lost', at: old * 1000 },
+    { waitId: waits[1], monitorId: '2', ended: 'lost', at: old * 1000 },
+  ], 'nobody asked to be woken by the third');
+});
+
+test('only a wake that was asked for counts: not a silent monitor, an ended signal subscription, or a stopped command', async () => {
+  const { id, waits } = killed({ command: waitsFor('end-2') }, { command: waitsFor('end-2'), onSignal: 'a signal' }, { command: waitsFor('end-2', 'exit 0'), onDone: 'stopped by hand' });
+  writeFileSync(join(jobPath(waits[2]), 'stop'), 'true');
+  await over(waits[2]);
+  letEnd('end-2');
+  await over(waits[0]); await over(waits[1]);
+  assert.deepEqual(pendingMonitorWakes(id), []);
+});
+
+test('a wake in the outbox counts until the transcript holds it; a clean quit and a transfer leave none', async t => {
+  const a = await make(undefined, { busy: true });
+  t.after(() => a.shutdown());
+  const wait = waitToken(await createJob(a, { onDone: 'busy at the end', description: 'short job' }), 'monitor');
+  await until(async () => (await a.tool('MonitorList')).includes('[completed]'));
+  assert.equal(pendingMonitorWakes(a.id), 'unknown', 'no transcript to compare with');
+  writeFileSync(file(a.id), '{"type":"session"}\n');
+  const [found, ...more] = pendingMonitorWakes(a.id);
+  assert.deepEqual(more, []);
+  assert.equal(found.waitId, wait); assert.equal(found.ended, 'completed'); assert.equal(found.exitCode, 0); assert.equal(found.description, 'short job');
+  assert.equal(a.transfer('prepare', { to: randomUUID() }).ok, true);
+  assert.deepEqual(pendingMonitorWakes(a.id), []);
+  const b = await make(undefined, { busy: true });
+  await createJob(b, { onDone: 'never read' });
+  await until(async () => (await b.tool('MonitorList')).includes('[completed]'));
+  await b.shutdown();
+  assert.deepEqual(pendingMonitorWakes(b.id), []);
+});
+
+test('no record is no wake; a record that cannot be read is unknown', async () => {
+  assert.deepEqual(pendingMonitorWakes(randomUUID()), []);
+  assert.equal(pendingMonitorWakes('../other'), 'unknown');
+  const { id, waits: [wait] } = killed({ command: waitsFor('end-3'), onDone: 'unreadable' });
+  letEnd('end-3');
+  await over(wait);
+  assert.equal(pendingMonitorWakes(id).length, 1);
+  const state = readFileSync(jobState(wait));
+  writeFileSync(jobState(wait), '{');
+  assert.equal(pendingMonitorWakes(id), 'unknown');
+  writeFileSync(jobState(wait), state);
+  writeFileSync(resolveLoopStorePath(id), '{');
+  assert.equal(pendingMonitorWakes(id), 'unknown');
+  assert.equal(readFileSync(resolveLoopStorePath(id), 'utf8'), '{', 'a damaged file is left for its owner');
 });
