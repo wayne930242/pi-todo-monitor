@@ -14,6 +14,7 @@ import { registerSessionRuntimeHooks } from "./runtime/session-runtime.ts";
 import { isStaleExtensionContextError } from "./runtime/stale-context.ts";
 import { CronScheduler } from "./scheduler.ts";
 import { LoopStore } from "./store.ts";
+import { enableUpdates } from "./tools/exposure.ts";
 import { registerLoopTools } from "./tools/loop-tools.ts";
 import { registerMonitorTools } from "./tools/monitor-tools.ts";
 import { TriggerSystem } from "./trigger-system.ts";
@@ -205,7 +206,12 @@ export default function (pi: ExtensionAPI) {
     getStore: (asked?: boolean) => { owned(asked); return store; },
     getMonitorManager: (asked?: boolean) => { owned(asked); return monitors; },
     // The loop exists already: its first wake waits for the database, the tool does not fail.
-    getTriggerSystem: () => triggers, onDynamicLoopActivated: (entry: LoopEntry) => guard(() => onLoopFire(entry), `loop:${entry.id}`), onLoopStopped: notices.discardLoop,
+    getTriggerSystem: () => triggers,
+    onDynamicLoopActivated(entry: LoopEntry) {
+      enableUpdates(pi, true);
+      guard(() => onLoopFire(entry), `loop:${entry.id}`);
+    },
+    onLoopStopped: notices.discardLoop,
     onMonitorStopping: notices.discardMonitorSignals,
   };
   registerMonitorsCommand(shared);

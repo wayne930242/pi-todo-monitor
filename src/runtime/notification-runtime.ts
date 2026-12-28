@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { formatTrigger } from "../loop-format.ts";
 import { type NotificationDeliveryGroup, type NotificationReducerEvent, type NotificationReducerState, type ReducerNotification, reduceNotificationState } from "../notification-reducer.ts";
+import { enableUpdates } from "../tools/exposure.ts";
 import type { CommandReportedOutcome, DynamicLoopState, LoopEntry, MonitorEntry, MonitorOutcome, Trigger } from "../types.ts";
 import type { LoopExpiredPayload } from "./loop-events.ts";
 import { acquireReadOnlyWakeGuard, getReadOnlyWakeGuardStatus, releaseReadOnlyWakeGuard } from "./read-only-guard-runtime.ts";
@@ -358,6 +359,8 @@ export function createNotificationRuntime({ pi, guard, active, verify, checkpoin
       const details = notifications.length > 1 ? { ...deliveryDetails(primary), ...digestDetails(notifications) } : deliveryDetails(primary);
       const noticeIds = notifications.map(item => item.noticeId);
       if (!verify()) throw new Error("Stale monitor owner");
+      // Declare before queuing the wake: message_end is too late for a steer.
+      if (notifications.some(isDynamicWake)) enableUpdates(pi, true);
       pi.sendMessage({ customType: "pi-loop-monitor", content: content + annotation, display: false, details: { ...details, noticeIds, todoWaits } }, { deliverAs: "steer", triggerTurn: true });
       inFlight = notifications;
       reconcile();

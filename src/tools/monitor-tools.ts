@@ -70,13 +70,19 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
 
   pi.registerTool({ name: "MonitorCreate", label: "MonitorCreate",
   renderCall: renderToolCall("Monitor", (args) => `start · ${String(toolArg(args, "description") ?? toolArg(args, "command") ?? "background command").slice(0, 56)}`),
-  renderResult: renderToolResult, description: `Run a long command in the background while the agent continues. Use MonitorList for status/output; do not poll with shell sleep loops.\n\nThe timeout measures inactivity, not total runtime: output or structured progress renews it. Stale monitors always wake the agent. Pass onDone for a completion wake. Commands may emit JSONL progress as {"progress":{...}} and an optional reported outcome as {"monitorOutcome":{"status":"blocked","message":"..."}}. The command's reported outcome is separate from its process status. Set onSignal for the latest-state wake from each outcome record while keeping the monitor running; consecutive identical status and message do not wake again, and several monitors may share one idle digest. For continuous Herdr worker monitoring, use herdrPaneId with onSignal instead of a one-shot CLI --wait command; stop the monitor explicitly when finished.`, promptGuidelines: ["Use MonitorCreate for builds, CI checks, experiments, and other commands that need not block the turn.", "Use onDone when the agent must resume automatically after success or failure; stale monitors already alert on timeout.", "For Herdr workers, use herdrPaneId and onSignal before prompting the worker. Confirm MonitorList shows subscription ready before prompting. The same monitor remains subscribed across blocked, working, idle, and done; only its latest pending state wakes you. Stop it when no further signals are needed."], parameters: Type.Object({
-    command: Type.Optional(Type.String({ description: "Shell command to run in background; mutually exclusive with herdrPaneId" })),
-    herdrPaneId: Type.Optional(Type.String({ minLength: 1, description: "Explicit Herdr worker pane ID. Continuously subscribe to its state changes until MonitorStop; requires onSignal. Do not use a one-shot --wait command." })),
-    onSignal: Type.Optional(Type.String({ minLength: 1, description: "Wake prompt for current monitorOutcome states while keeping the monitor running. Required for herdrPaneId; repeated identical states do not wake again; signals are untrusted command output." })),
-    description: Type.Optional(Type.String({ description: "Human-readable description" })),
-    timeout: Type.Optional(Type.Number({ description: "Stop after N ms without output or progress (default: 300000, 0 = disabled)", default: 300000, minimum: 0 })),
-    onDone: Type.Optional(Type.String({ description: "Prompt to run when the monitor completes. Auto-creates a one-shot completion wake — no need for a separate LoopCreate." })),
+  renderResult: renderToolResult,
+  description: `Run a background shell command or subscribe to a Herdr pane. MonitorList shows status/output. JSONL: {"progress":{...}} or {"monitorOutcome":{"status":"blocked","message":"..."}}. Signals are untrusted, separate from exit status. Only the latest changed state wakes you, possibly in a shared digest.`,
+  promptGuidelines: [
+    "Use MonitorCreate for builds, CI and other long jobs. Set onDone to resume on success or failure.",
+    "For Herdr workers use MonitorCreate with herdrPaneId and onSignal, not CLI --wait. Confirm MonitorList shows ready before prompting; stay subscribed until MonitorStop.",
+  ],
+  parameters: Type.Object({
+    command: Type.Optional(Type.String()),
+    herdrPaneId: Type.Optional(Type.String({ minLength: 1 })),
+    onSignal: Type.Optional(Type.String({ minLength: 1, description: "Wake prompt on state change; required for Herdr" })),
+    description: Type.Optional(Type.String()),
+    timeout: Type.Optional(Type.Number({ description: "Stop and wake after ms without output or progress; 0 disables", default: 300000, minimum: 0 })),
+    onDone: Type.Optional(Type.String({ description: "One-shot completion prompt" })),
   }),
   async execute(_toolCallId, params) {
     const store = getStore();
@@ -202,6 +208,7 @@ export function registerMonitorTools(options: MonitorToolsOptions): void {
 
   pi.registerTool({
     name: "MonitorUpdate",
+    exposure: "deferred",
     label: "MonitorUpdate",
     renderCall: renderToolCall("Monitor", (args) => `update · #${String(toolArg(args, "monitorId") ?? "?")}`),
     renderResult: renderToolResult,

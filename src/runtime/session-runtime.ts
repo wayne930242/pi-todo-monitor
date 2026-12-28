@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent, SessionStart
 import type { JobManager } from "../jobs/manager.ts";
 import type { CronScheduler } from "../scheduler.ts";
 import type { LoopStore } from "../store.ts";
+import { enableUpdates } from "../tools/exposure.ts";
 import type { TriggerSystem } from "../trigger-system.ts";
 import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.ts";
 import { Custody, CustodyUnavailable, refuseUnavailable, validSession, type Work } from "./custody.ts";
@@ -217,6 +218,7 @@ export function registerSessionRuntimeHooks(options: Options) {
       const entry = store.get(notice.loopId);
       if (entry?.waitId && notice.waitIds?.includes(entry.waitId)) store.delete(entry.id);
     }
+    if (store.list().some(entry => entry.trigger.type === "dynamic")) enableUpdates(pi, true);
     triggers.start(saved?.clean ? undefined : saved?.clocks, saved?.debounce);
     if (saved) {
       checkpoint();
@@ -344,7 +346,10 @@ export function registerSessionRuntimeHooks(options: Options) {
     options.setContext(ctx);
     local?.scheduler.pump(Date.now());
   }));
-  pi.on("before_agent_start", (_event, ctx) => guard(() => { if (current()) options.setContext(ctx); }));
+  pi.on("before_agent_start", (_event, ctx) => {
+    enableUpdates(pi, !!local?.store.list().some(entry => entry.trigger.type === "dynamic"));
+    guard(() => { if (current()) options.setContext(ctx); });
+  });
   pi.on("agent_start", (_event, ctx) => {
     if (closed) return;
     notices.syncRuntimeState({ agentRunning: true, hasPendingMessages: ctx.hasPendingMessages() });

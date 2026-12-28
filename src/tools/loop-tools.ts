@@ -213,19 +213,16 @@ export function registerLoopTools(options: LoopToolsOptions): void {
     label: "LoopCreate",
     renderCall: renderToolCall("Loop", (args) => `create · ${String(toolArg(args, "prompt") ?? "scheduled work").slice(0, 56)}`),
     renderResult: renderToolResult,
-    description: `Create a persistent cron, event, hybrid, or idle loop for recurring checks and event reactions; never use shell sleep loops. Polling needs maxFires; observation-only loops should be readOnly. A completed iteration, unchanged result, or temporarily empty check is not a reason to delete the loop.`,
-    promptGuidelines: [
-      "Prefer event triggers; use triggerType `idle` with trigger `idle` for agent-paced continuation of one evolving goal.",
-      "Use LoopDelete only for explicit cancellation or a satisfied stop condition—not after a normal, empty, or unchanged iteration. Report the created loop ID.",
-    ],
+    description: `Schedule persistent checks. Prefer events; polling needs maxFires. Use readOnly for observation. For one evolving goal set trigger and triggerType to idle.`,
+    promptGuidelines: ["Use LoopCreate instead of shell sleep loops. Report the loop ID."],
     parameters: Type.Object({
-      trigger: Type.String({ description: "Cron expression (e.g., '5m', '1h', '0 9 * * 1-5'), event source (e.g., 'tool_execution_start'), hybrid spec, or literal 'idle' with triggerType='idle'" }),
-      prompt: Type.String({ description: "Prompt to run when the loop fires" }),
-      recurring: Type.Optional(Type.Boolean({ description: "Whether loop repeats (default: true)", default: true })),
-      triggerType: Type.Optional(Type.String({ description: "cron, event, hybrid, or idle (cron/event inferred from trigger string if omitted)", enum: ["cron", "event", "hybrid", "idle"] })),
-      debounceMs: Type.Optional(Type.Number({ description: "Debounce for hybrid triggers (default: 30000)", default: 30000 })),
-      readOnly: Type.Optional(Type.Boolean({ description: "Restrict the agent to read-only tools when this loop fires (default: false)", default: false })),
-      maxFires: Type.Optional(Type.Integer({ description: "Auto-stop after N fires. Prevents infinite token burn on polling loops.", minimum: 1 })),
+      trigger: Type.String({ description: "Inferred cron (5m, 0 9 * * 1-5) or event (tool_execution_start), hybrid spec or idle" }),
+      prompt: Type.String(),
+      recurring: Type.Optional(Type.Boolean({ default: true })),
+      triggerType: Type.Optional(Type.String({ enum: ["cron", "event", "hybrid", "idle"] })),
+      debounceMs: Type.Optional(Type.Number({ description: "Hybrid only", default: 30000 })),
+      readOnly: Type.Optional(Type.Boolean({ default: false })),
+      maxFires: Type.Optional(Type.Integer({ minimum: 1 })),
     }),
     async execute(_toolCallId, params) {
       const { trigger: triggerInput, prompt, recurring, triggerType, debounceMs, readOnly, maxFires } = params;
@@ -377,6 +374,7 @@ export function registerLoopTools(options: LoopToolsOptions): void {
 
   pi.registerTool({
     name: "LoopUpdate",
+    exposure: "deferred",
     label: "LoopUpdate",
     renderCall: renderToolCall("Loop", (args) => `update · #${String(toolArg(args, "id") ?? "?")} · ${String(toolArg(args, "status") ?? "continue")}`),
     renderResult: renderToolResult,
@@ -440,7 +438,7 @@ export function registerLoopTools(options: LoopToolsOptions): void {
     label: "LoopDelete",
     renderCall: renderToolCall("Loop", (args) => `${String(toolArg(args, "action") ?? "delete")} · #${String(toolArg(args, "id") ?? "?")}`),
     renderResult: renderToolResult,
-    description: `Pause or delete a loop. Do neither after a normal, empty, or unchanged iteration: recurring loops persist and dynamic loops use LoopUpdate. Delete only for explicit cancellation or a satisfied stop condition; pause only for a genuine temporary blocker or required user authority.`,
+    description: `Delete only on explicit cancellation or a met stop condition; pause only for a real blocker or required authority. Never do either after a normal, empty or unchanged iteration.`,
     parameters: Type.Object({
       id: Type.String({ description: "Loop ID to delete or pause" }),
       action: Type.Optional(Type.String({ description: "delete or pause (default: delete)", enum: ["delete", "pause"], default: "delete" })),
