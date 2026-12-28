@@ -11,6 +11,8 @@ export interface JobRef {
   waitId: string;
   timeout: number;
   startedAt: number;
+  /** For a reader outside the session (runtime/pending-wakes.ts). */
+  description?: string;
   handled?: boolean;
   lostAt?: number;
   outputLines?: number;

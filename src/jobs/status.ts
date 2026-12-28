@@ -26,11 +26,19 @@ export function readJob(ref: JobRef): JobSnapshot {
 
 function inspect(ref: JobRef) {
   const stat = statSync(join(directory(ref.waitId), "state"), { throwIfNoEntry: false });
-  return stat && { stamp: `${stat.ino}:${stat.mtimeMs}:${stat.size}`, stale: Date.now() - stat.mtimeMs >= STALE_MS };
+  return stat && { stamp: `${stat.ino}:${stat.mtimeMs}:${stat.size}`, at: stat.mtimeMs, stale: Date.now() - stat.mtimeMs >= STALE_MS };
 }
 
 export function verifyJob(ref: JobRef) {
   if (readJob(ref).entry.status === "running" && inspect(ref)?.stale !== false) throw new Error("No recent runner heartbeat");
+}
+
+/** One look by a reader that owns nothing, so without the grace of observe(). */
+export function glance(ref: JobRef): MonitorEntry {
+  const entry = ref.lostAt !== undefined || inspect(ref) ? readJob(ref).entry : placeholder(ref);
+  if (entry.status !== "running") return entry;
+  const at = Math.trunc(inspect(ref)?.at ?? ref.startedAt);
+  return Date.now() - at < STALE_MS ? entry : { ...entry, status: "error", stopReason: "lost", completedAt: at };
 }
 
 export interface Observation {

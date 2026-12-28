@@ -86,7 +86,8 @@ export class JobManager {
     if (!this.options.active()) throw new Error("Monitor transfer in progress");
     if (this.list().filter(m => m.status === "running").length >= MAX_RUNNING_MONITORS) throw new Error("Maximum of 25 running monitors reached");
     if (!Number.isFinite(timeout) || timeout < 0) throw new Error("Monitor timeout must be a finite nonnegative number");
-    const ref: JobRef = { id: String(this.nextId++), waitId: `monitor:${randomUUID()}`, timeout, startedAt: Date.now() };
+    const ref: JobRef = { id: String(this.nextId++), waitId: `monitor:${randomUUID()}`, timeout, startedAt: Date.now(),
+      ...(description ? { description: description.slice(0, 200) } : {}) };
     const entry = { ...placeholder(ref), command, description };
     this.jobs.set(ref.id, { ref, entry });
     return entry;

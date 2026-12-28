@@ -4,7 +4,7 @@
 
 Pi loads `./src/index.ts` from the package manifest.
 The package root and `pi-todo-monitor/api` export compiled JavaScript and TypeScript declarations.
-The API exports `LoopStore`, `resolveLoopStorePath`, and the loop and monitor types.
+The API exports `LoopStore`, `resolveLoopStorePath`, `pendingMonitorWakes`, and the loop and monitor types.
 The extension keeps the `pi-loop-monitor` message type and guard identifiers, the `PI_LOOP_DEBUG` setting, and the session file format from `pi-loop-monitor` 0.2.8.
 
 ## Ownership
@@ -128,6 +128,27 @@ Pi Ask owns restoration on `agent_settled` and session shutdown.
 
 Loop persistence uses PID locks with stale-owner detection, unique temporary snapshots, file and directory fsync, atomic rename, and previous-snapshot recovery.
 Corruption fails visibly when no valid snapshot remains.
+
+## Pending wakes of an ended session
+
+`pendingMonitorWakes(sessionId)` lists the finished monitors of a session whose wake has not reached its agent.
+Call it from another process, and only for a session whose pi has ended: the records of a live session look the same.
+
+| Answer | Meaning |
+|---|---|
+| `[]` | No wake is pending, or the session quit cleanly or handed its work over |
+| `PendingMonitorWake[]` | One row per monitor, oldest first: `waitId`, `monitorId`, `description?`, `ended`, `exitCode?`, `at` |
+| `"unknown"` | A record is locked, damaged or cannot be read |
+
+`ended` is `completed`, `error`, `timeout` or `lost`, and `at` is the end in milliseconds since the Unix epoch, or the last heartbeat for `lost`.
+Only monitors with `onDone` or `onSignal` count.
+One with `onSignal` alone counts when it was lost or timed out before the session ended, because nothing else about its end wakes the agent.
+Running monitors and monitors stopped by hand are left out.
+
+The call waits at most 200 ms for a lock.
+It takes no ownership and changes no record; the next start of the session delivers the wake as usual.
+`lost` rests on one look at the heartbeat, and a runner can miss it for some seconds after the machine sleeps.
+Act on `lost` only when a second call a minute later returns it again.
 
 ## Interactive dashboard
 
