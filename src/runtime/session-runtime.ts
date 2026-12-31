@@ -389,7 +389,7 @@ export function registerSessionRuntimeHooks(options: Options) {
           }
         });
         connect = held = undefined;
-        if (before && !ready) letGo("While this session was open in another pi, its monitors and loops were handed over to a new session. Go on there.");
+        if (!ready && (before || away)) letGo("While this session was open in another pi, its monitors and loops were handed over to a new session. Go on there.");
         before = undefined;
         if (custody?.uncleared) unsaved = true;
         if (unsaved) later(); else outage = undefined;

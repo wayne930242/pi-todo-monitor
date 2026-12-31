@@ -210,6 +210,22 @@ test('a session that the other pi handed over stays let go, and says where its w
   await lets(a, events, /handed over/);
 });
 
+test('a pi that waited for a session which was handed over says so, and names no process that is gone', async t => {
+  const other = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' }), { a } = await overwritten(t, 'gate-waited', JSON.stringify({ id: randomUUID(), pid: other.pid }));
+  t.after(() => other.kill());
+  const b = await make(a.id, { start: { reason: 'resume' } });
+  t.after(() => b.shutdown());
+  await assert.rejects(b.tool('MonitorList'), new RegExp(`process ${other.pid}\\b`));
+  const db = database();
+  db.prepare('INSERT INTO offers VALUES (?, ?)').run(a.id, JSON.stringify({ id: randomUUID(), mode: 'handover', to: randomUUID(), phase: 'claimed' }));
+  db.close();
+  change(a.id, 'work', null);
+  other.kill();
+  await until(async () => /handed over/.test(await answer(b.tool('MonitorList'))), 100);
+  assert.match(await answer(b.tool('MonitorList')), /handed over/);
+  assert.match(b.notes.at(-1), /handed over/);
+});
+
 test('a session taken by a pi that is gone already is taken back without a word', async t => {
   const { a, events, wait } = await overwritten(t, 'gate-back', JSON.stringify({ id: randomUUID(), pid: spawnSync('true').pid }));
   await delay(600);
