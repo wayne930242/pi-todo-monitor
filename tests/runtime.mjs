@@ -65,6 +65,15 @@ test('legacy and new loop wait ids survive reload and paused schedule handover; 
   assert.equal('dueAt' in b.messages[0].details, false);
 });
 
+test('a session that never made a loop leaves no loop file behind', async t => {
+  const id = randomUUID(), pi = await make(id), path = resolveLoopStorePath(id);
+  t.after(() => pi.shutdown());
+  await pi.tool('LoopList');
+  assert.equal(existsSync(path), false, 'after the start');
+  await pi.shutdown();
+  assert.equal(existsSync(path), false, 'after the quit');
+});
+
 test('a wake due during the second handover keeps its original time and fires once after claim', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 17, 6) });
   const a = await make(), b = await make(), c = await make();

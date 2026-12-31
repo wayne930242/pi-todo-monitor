@@ -7,6 +7,7 @@
 - A session whose monitors were taken anyway, by a pi with 0.5.0 or older, now says so.
   It takes them back once the other pi has quit; a command that was stopped meanwhile then wakes its `onDone` with `reason=lost`.
 - `monitor:finished` can carry `status: "stopped"` with `reason: "displaced"` and no `waitId`: this pi no longer watches the command, which may still be running.
+- A session that never makes a loop no longer leaves an empty loop file in `~/.pi/loops`.
 
 ## 0.5.0
 

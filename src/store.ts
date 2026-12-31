@@ -57,10 +57,11 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
   snapshot(): LoopStoreData {
     const loops = this.list();
     if (loops.every(entry => entry.waitId)) return { nextId: this.nextId, loops };
+    let named = false;
     return this.withLock(() => {
-      for (const entry of this.entries.values()) entry.waitId ??= `loop:${randomUUID()}`;
+      for (const entry of this.entries.values()) if (!entry.waitId) { entry.waitId = `loop:${randomUUID()}`; named = true; }
       return { nextId: this.nextId, loops: [...this.entries.values()] };
-    });
+    }, () => named);
   }
 
   /** Called only for a frozen source or for the addressed, empty successor. */
@@ -174,7 +175,7 @@ export class LoopStore extends ReducerBackedStore<LoopEntry, LoopReducerState, L
         expired.push({ entry, disposition: "deleted", reason: "resume_event_stale" });
       }
       return expired;
-    });
+    }, expired => expired.length > 0);
   }
   expireEventLoops(sessionStartedAt: number): number { return this.expireEventLoopEntries(sessionStartedAt).length; }
   clearAll(): number {
