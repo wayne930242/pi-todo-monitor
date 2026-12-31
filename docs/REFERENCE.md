@@ -12,8 +12,26 @@ The extension keeps the `pi-loop-monitor` message type and guard identifiers, th
 `LoopStore` keeps each session's controllers in `~/.pi/loops/loops-<session-id>.json`.
 A private directory, `~/.pi/loops/monitor-v1/`, holds the SQLite custody record and one directory per monitor.
 Only the current session runtime can change its work or send a wake.
-A replacement runtime for the same session supersedes the old runtime.
+After a reload, the new runtime of the same Pi process supersedes the old one.
 Use one local filesystem and one Pi writer per session file.
+
+### One session in two Pi processes
+
+The custody record names the Pi process that owns a session by its pid and start time.
+A second Pi that opens the session while that process lives gets no monitors and loops.
+It says so once with the pid, its monitor and loop tools refuse with the same message, and its quit stops nothing.
+It asks again at every tool call and at growing intervals of up to 30 seconds, and takes over once the first process has ended or left the session.
+Windows does not tell the start time cheaply, so there a reused pid holds the session until that process ends.
+
+Versions up to 0.5.0 record no process and take a session without asking.
+A Pi that starts takes over from such a record, because it cannot tell whether its owner still lives; reload running sessions after an upgrade.
+A session that such a version takes over lets go of its monitors, says so once, and emits `monitor:finished` with `status: "stopped"`, `reason: "displaced"` and no `waitId` for each of them.
+That event does not mean that the command ended.
+When the other Pi has quit, the session takes its work back and emits `monitor:started` again for commands that still run.
+A command that the other Pi stopped ends as `reason=lost`.
+If the other Pi was killed, run `/reload` in the session to get its work back.
+
+### Database faults
 
 All sessions of a user share the custody database, `custody.sqlite`.
 The first session with a suitable SQLite switches it to write-ahead log mode: 3.51.3 or later, 3.50.7 or later in 3.50, or 3.44.6 or later in 3.44.
@@ -27,7 +45,6 @@ A damaged file is reported at once; replacing it loses the pending wakes and the
 If the database does not answer when a session ends, its commands keep running and the next start of that session picks them up.
 Events still held only in memory at that point are lost.
 If a session reloads during an outage before anything of it was ever saved, its event loops are retired and must be created again.
-If one session is open in two pi processes and the older one could not reach the database until now, the older one takes over the session's work.
 A rotation tries for about eight seconds at shutdown to name its successor.
 If it cannot, the claim is refused: reopen the source session and send `abort` with the transfer ID.
 
@@ -205,6 +222,7 @@ It requires `onSignal`, defaults to no inactivity timeout, and automatically cre
 A handover reuses the same subscription without replaying commands or reconnecting to Herdr.
 
 Events: `monitor:started`, `monitor:output`, `monitor:signal`, `monitor:finished`, `monitor:done`, `monitor:error`, `loop:fire`, and `loops:expired`.
+See [one session in two Pi processes](#one-session-in-two-pi-processes) for `monitor:finished` with `reason: "displaced"`.
 
 ## Limits
 

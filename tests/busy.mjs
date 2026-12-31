@@ -394,6 +394,16 @@ test('a session that ends during the lock leaves its command and its wake to the
   }
 });
 
+test('a session that this pi leaves during the lock is free for another process after it', async t => {
+  const a = await make();
+  closing(t, a);
+  const release = hold();
+  await a.shutdown({ reason: 'resume' });
+  release();
+  assert.ok(row('SELECT lease FROM owners WHERE id=?', a.id).lease);
+  await until(() => row('SELECT lease FROM owners WHERE id=?', a.id).lease === null, 400);
+});
+
 for (const [name, ...error] of [['disk I/O error', 10, 'disk I/O error'], ['database or disk is full', 13, 'database or disk is full']]) {
   test(`${name}: nothing thrown, one wake afterwards`, async t => {
     const a = await make();

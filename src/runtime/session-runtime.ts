@@ -5,7 +5,7 @@ import type { LoopStore } from "../store.ts";
 import { enableUpdates } from "../tools/exposure.ts";
 import type { TriggerSystem } from "../trigger-system.ts";
 import type { LoopEntry, LoopExpiryDisposition, LoopExpiryReason } from "../types.ts";
-import { Custody, CustodyUnavailable, refuseUnavailable, validSession, type Work } from "./custody.ts";
+import { Custody, CustodyHeld, CustodyUnavailable, refuseTransfer, validSession, type Work } from "./custody.ts";
 import type { NotificationRuntime } from "./notification-runtime.ts";
 import { isReadOnlyWakeGuardAvailable } from "./read-only-guard-runtime.ts";
 import { isStaleExtensionContextError } from "./stale-context.ts";
@@ -34,6 +34,29 @@ const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 5_000;
 const TELL_AFTER_MS = 60_000;
 const BIND_FOR_MS = 8_000;
+const HELD_MIN_MS = 1_000;
+const HELD_MAX_MS = 30_000;
+
+/** The work of a runtime that gets its session back. The record is the newer
+ * account, unless the other pi quit and emptied it. A command that is missing
+ * there ended or was stopped unseen: it closes as lost, which wakes its onDone. */
+function regained(before: Work, saved: Work | undefined): Work {
+  const base = !saved || saved.clean ? { ...before, jobs: saved?.jobs ?? [] } : saved;
+  const open = new Map(before.jobs.flatMap(job => job.handled ? [] : [[job.waitId, job]]));
+  // An end that only the other pi was told is still news here.
+  const jobs = base.jobs.map(job => open.delete(job.waitId) ? { ...job, handled: false } : job);
+  for (const job of open.values()) jobs.push({ ...job, lostAt: Date.now() });
+  return { ...base, jobs, counter: Math.max(before.counter, saved?.counter ?? 1) };
+}
+/** The next pi of this session may be another process, and this one may live on.
+ * A record that stays ours would keep it waiting. */
+function leave(owner: Custody) {
+  try { owner.release(); } catch (error) {
+    if (!(error instanceof CustodyUnavailable)) { owner.close(); throw error; }
+    if (!error.damaged) { setTimeout(() => leave(owner), RETRY_MAX_MS).unref(); return; }
+  }
+  owner.close();
+}
 
 /** The lifecycle hook is the only authority for the session identity. No bus
  * message supplies a file path, executable code, or a runtime generation. */
@@ -46,8 +69,17 @@ export function registerSessionRuntimeHooks(options: Options) {
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let closed = false;
   let ready = false;
-  /** Opens the custody record; stays set until the database has let it. */
-  let connect: ((asked: boolean) => void) | undefined;
+  let open: ((asked: boolean) => void) | undefined;
+  /** `open`, until the database and any other pi with this session have let it. */
+  let connect: typeof open;
+  /** Another pi has the session. Nothing here acts for it; `connect` asks again at `until`. */
+  let held: { error: CustodyHeld; until: number; delay: number } | undefined;
+  /** Why the tools refuse, once this runtime lost or never got the session. */
+  let away: string | undefined;
+  /** What was here when another runtime took the session, and what listeners were told is gone. */
+  let before: Work | undefined;
+  const dropped = new Set<string>();
+  let leaving = false;
   let outage: { since: number; until: number; delay: number; told: boolean; error: CustodyUnavailable } | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   /** Memory is ahead of the database. Nothing is sent or used up until it is not. */
@@ -68,7 +100,7 @@ export function registerSessionRuntimeHooks(options: Options) {
   }
   function later() {
     if (closed || retry) return;
-    retry = setTimeout(() => { retry = undefined; guard(flush); }, Math.max(0, (outage?.until ?? 0) - performance.now()));
+    retry = setTimeout(() => { retry = undefined; guard(flush); }, Math.max(0, (outage?.until ?? held?.until ?? 0) - performance.now()));
     retry.unref();
   }
   /** The only way to the database: a tick backs off, an asked call does not. */
@@ -103,7 +135,9 @@ export function registerSessionRuntimeHooks(options: Options) {
     settling = true;
     patient = asked;
     try {
-      connect?.(asked);
+      if (!connect) { if (ready && !leaving && !owns(asked)) displaced(asked); }
+      else if (!held || (!leaving && (asked || performance.now() >= held.until))) connect(asked);
+      else later();
       if (unsaved && ready) checkpoint(asked, true);
       for (const [key, fn] of deferred) {
         try { fn(); } catch (error) {
@@ -131,7 +165,11 @@ export function registerSessionRuntimeHooks(options: Options) {
     if (closed) return false;
     if (!sessionId) return true;
     if (asked) settle(true);
+    if (held) return false;
     if (connect) throw outage?.error ?? new CustodyUnavailable();
+    return owns(asked);
+  }
+  function owns(asked = false): boolean {
     if (!ready || !custody) return false;
     const now = answers();
     if (now.mine === undefined) {
@@ -140,6 +178,47 @@ export function registerSessionRuntimeHooks(options: Options) {
       if (!unsaved) outage = undefined;
     }
     return now.mine;
+  }
+  /** Another runtime took the session from this one: a pi with an older version
+   * asks nobody. Take it back if that pi is gone, else let go. */
+  function displaced(asked: boolean) {
+    before = work();
+    ready = unsaved = false;
+    finishing = [];
+    local!.triggers.stop();
+    custody!.close();
+    custody = undefined;
+    connect = open;
+    connect?.(asked);
+  }
+  function standBy(error: CustodyHeld) {
+    const first = !held, delay = held ? Math.min(HELD_MAX_MS, held.delay * 2) : HELD_MIN_MS;
+    outage = undefined;
+    held = { error, delay, until: performance.now() + delay };
+    if (error.pid === process.pid) {
+      // A newer runtime of this very pi has it, and its listeners.
+      connect = held = before = undefined;
+      monitors.detach();
+      return;
+    }
+    if (first) letGo(error.message);
+    away = error.message; // The holder can change; only the first is announced.
+    later();
+  }
+  /** Listeners must not count commands that this pi no longer watches, nor take
+   * them for ended: no waitId, so no todo is settled by it. */
+  function letGo(message: string) {
+    away = message;
+    local?.triggers.stop();
+    monitors.detach();
+    notices.restore();
+    options.paint();
+    for (const { id, outputLines, handled } of before?.jobs ?? []) {
+      if (handled) continue;
+      dropped.add(id);
+      pi.events.emit("monitor:finished", { monitorId: id, status: "stopped", reason: "displaced", outputLines });
+    }
+    options.problem(message);
   }
   /** The last look before a message leaves: another process may own it by now. */
   function verify() {
@@ -201,12 +280,16 @@ export function registerSessionRuntimeHooks(options: Options) {
   function resume(saved?: Work) {
     const { store, triggers } = local!;
     const at = Date.now();
-    connect = undefined;
+    connect = held = away = undefined;
+    if (before) saved = regained(before, saved);
     store.snapshot();
     monitors.restore(saved?.jobs ?? [], saved?.counter ?? 1);
     notices.restore(saved?.notifications);
     ready = true;
     answers().mine = true; // custody.start has just read our lease
+    for (const { id, waitId, lostAt, timeout, startedAt, description } of monitors.refs()) {
+      if (dropped.delete(id) && lostAt === undefined) pi.events.emit("monitor:started", { monitorId: id, waitId, command: "[background command]", description, timeout, timestamp: startedAt });
+    }
     if (!saved || saved.clean) options.recover();
     for (const record of store.expireEntries(at)) options.expire(record.entry, record.disposition, record.reason);
     // Only an actual transfer or unexpected process death resumes subscriptions.
@@ -242,7 +325,9 @@ export function registerSessionRuntimeHooks(options: Options) {
     unsaved = false;
     finishing = [];
     deferred.clear();
-    outage = known = connect = changedTasks = undefined;
+    dropped.clear();
+    outage = known = connect = held = away = before = changedTasks = undefined;
+    leaving = false;
     if (!validSession(id)) throw new Error("Invalid Pi session identity");
     options.setContext(ctx);
     local = options.open(id);
@@ -279,7 +364,7 @@ export function registerSessionRuntimeHooks(options: Options) {
         unsaved = false;
         finishing = [];
         deferred.clear();
-        known = connect = undefined;
+        known = connect = held = undefined;
         triggers.stop();
         monitors.detach();
         notices.restore();
@@ -293,27 +378,30 @@ export function registerSessionRuntimeHooks(options: Options) {
     };
     heartbeat = setInterval(() => guard(() => { if (current()) flush(); }), 30_000);
     heartbeat.unref();
-    connect = asked => {
-      const again = connect;
+    open = asked => {
       try {
         ask(asked, () => {
-          const next = new Custody(identified, host, asked);
+          const next = new Custody(identified, host, asked, !!before);
           custody = next;
           try { next.start(resume, asked); } catch (error) {
             if (error instanceof CustodyUnavailable) { next.close(); custody = undefined; }
             throw error;
           }
         });
-        connect = undefined;
+        connect = held = undefined;
+        if (before && !ready) letGo("While this session was open in another pi, its monitors and loops were handed over to a new session. Go on there.");
+        before = undefined;
         if (custody?.uncleared) unsaved = true;
         if (unsaved) later(); else outage = undefined;
       } catch (error) {
-        // Only an unavailable database is worth another try.
-        connect = error instanceof CustodyUnavailable ? again : undefined;
+        // A database that is unavailable or a pi that will end is worth another try.
+        connect = error instanceof CustodyUnavailable || error instanceof CustodyHeld ? open : undefined;
         if (connect) ready = false;
-        throw error;
+        if (!(error instanceof CustodyHeld)) throw error;
+        standBy(error);
       }
     };
+    connect = open;
     triggers.listen();
     try { connect(true); } catch (error) { if (!(error instanceof CustodyUnavailable)) throw error; }
   }
@@ -324,10 +412,11 @@ export function registerSessionRuntimeHooks(options: Options) {
   pi.events.on("todo-monitor:transfer", raw => reply(() => {
     if (closed || !sessionId || identity?.() !== sessionId) return;
     try { settle(true); } catch (error) {
-      if (error instanceof CustodyUnavailable) refuseUnavailable(raw, sessionId, error);
+      if (error instanceof CustodyUnavailable) refuseTransfer(raw, sessionId, error);
       throw error;
     }
-    custody?.answer(raw, resume);
+    if (held) refuseTransfer(raw, sessionId, held.error);
+    else custody?.answer(raw, resume);
     if (custody?.uncleared) { unsaved = true; later(); }
   }));
   // Asked before a reload from outside: do this session's monitors and loops survive it?
@@ -393,6 +482,7 @@ export function registerSessionRuntimeHooks(options: Options) {
   }
   pi.on("session_shutdown", async event => {
     if (closed) return;
+    leaving = true;
     let stop = false, keep = false;
     reply(() => {
       try {
@@ -434,9 +524,10 @@ export function registerSessionRuntimeHooks(options: Options) {
         });
       } else monitors.detach();
     } finally {
-      custody?.close();
+      if (custody && (event as { reason?: string }).reason === "reload") custody.close();
+      else if (custody) leave(custody);
       options.setContext(undefined);
     }
   });
-  return { active, verify, writable, checkpoint, afterSave, guard };
+  return { active, away: () => away, verify, writable, checkpoint, afterSave, guard };
 }

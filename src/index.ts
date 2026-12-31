@@ -171,7 +171,8 @@ export default function (pi: ExtensionAPI) {
       return { store, scheduler, triggers };
     },
     setContext(ctx) { latestCtx = ctx; if (ctx) widget.setUICtx(ctx.ui); },
-    paint: updateWidget,
+    // The loop file may belong to another pi now: show nothing of it.
+    paint() { if (runtime.away()) widget.dispose(); else updateWidget(); },
     retire() { for (const id of pendingReadOnlyRetirements) retireReadOnlyLoop(id); },
     recover() {
       for (const entry of store.list()) {
@@ -199,7 +200,7 @@ export default function (pi: ExtensionAPI) {
   }));
   // A tool or command waits for the database; a screen that repaints does not.
   function owned(asked = true) {
-    if (!runtime.active(asked) || !current()) throw new Error("Monitor custody transferred or inactive");
+    if (!runtime.active(asked) || !current()) throw new Error(runtime.away() ?? "Monitor custody transferred or inactive");
   }
   const shared = {
     pi, updateWidget,

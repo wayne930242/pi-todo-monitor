@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Opening a session that is already open in another pi no longer takes its monitors and loops away, and quitting that second pi no longer stops the commands.
+  The second pi says once which process has them, and takes over by itself after that process has ended.
+- A session whose monitors were taken anyway, by a pi with 0.5.0 or older, now says so.
+  It takes them back once the other pi has quit; a command that was stopped meanwhile then wakes its `onDone` with `reason=lost`.
+- `monitor:finished` can carry `status: "stopped"` with `reason: "displaced"` and no `waitId`: this pi no longer watches the command, which may still be running.
+
 ## 0.5.0
 
 - `pi-todo-monitor/api` exports `pendingMonitorWakes(sessionId)`: which monitors of a session that ended without a quit are finished while their `onDone` or `onSignal` wake still waits.

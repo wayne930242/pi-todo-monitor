@@ -7,6 +7,7 @@ import { type JobRef, privateDirectory, root, UUID } from "../jobs/files.ts";
 import { readJob } from "../jobs/status.ts";
 import type { LoopStoreData } from "../types.ts";
 import type { NotificationSnapshot } from "./notification-runtime.ts";
+import { isAlive, type PiProcess, thisProcess } from "./pi-process.ts";
 
 export interface Work {
   clean?: boolean;
@@ -76,6 +77,42 @@ export class CustodyUnavailable extends Error {
     this.damaged = damaged;
   }
 }
+/** Another living pi has this session. It keeps the monitors and loops. */
+export class CustodyHeld extends Error {
+  /** Unset for a pi with a version that did not record it. */
+  readonly pid?: number;
+  constructor(pid: number | undefined, displaced: boolean) {
+    const other = pid === undefined ? "another pi with an older pi-todo-monitor" : `another pi (process ${pid})`;
+    const back = pid === undefined
+      ? "They come back when that pi quits; if it was killed instead, run /reload here."
+      : displaced ? "They come back when that pi has ended." : "This pi takes over by itself when that one has ended.";
+    super(displaced
+      ? `This session was opened in ${other}, which now has its monitors and loops. ${back}`
+      : `This session is already open in ${other}, which keeps its monitors and loops. Nothing was started, stopped or changed here. ${back}`);
+    this.name = "CustodyHeld";
+    this.pid = pid;
+  }
+}
+interface Owner { file: string | null; lease: string | null; work: string | null }
+/** A lease names its process. Versions up to 0.5.0 wrote a bare UUID. */
+function holderOf(lease: string): PiProcess | undefined {
+  if (!lease.startsWith("{")) return;
+  const { pid, started } = JSON.parse(lease) as PiProcess;
+  return { pid, started };
+}
+/** Throws when the session belongs to another runtime that still lives.
+ *
+ * An old lease without a process says nothing about its pi, and stays in the
+ * record after a quit. A pi that starts takes it over, as every version did. A
+ * pi that lost the session to it knows more: that lease is newer than its own,
+ * so its pi lives until a quit has emptied the work. */
+function refuseHeld(owner: Owner | undefined, displaced: boolean) {
+  if (!owner?.lease) return;
+  const holder = holderOf(owner.lease);
+  if (!holder) {
+    if (displaced && owner.work && !(JSON.parse(owner.work) as Work).clean) throw new CustodyHeld(undefined, true);
+  } else if (holder.pid === process.pid ? displaced : isAlive(holder)) throw new CustodyHeld(holder.pid, displaced);
+}
 // Pi cannot draw or read keys during the wait, so only a caller that asked
 // for an answer waits long. A tick gives up and comes back.
 const TICK_WAIT_MS = 100;
@@ -86,8 +123,8 @@ export function validSession(id: unknown): id is string {
   return typeof id === "string" && id.length <= 224 && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(id);
 }
 
-/** Reply for a request to this session that the database cannot decide now. */
-export function refuseUnavailable(raw: unknown, id: string, { message }: CustodyUnavailable) {
+/** Reply for a request to this session that this runtime cannot decide now. */
+export function refuseTransfer(raw: unknown, id: string, { message }: CustodyUnavailable | CustodyHeld) {
   const q = raw as Request;
   if (addressed(q, id)) q.out = refused(message);
 }
@@ -108,7 +145,7 @@ export function walIsSafe(version: string) {
 export class Custody {
   private readonly local: Local;
   private readonly db: DatabaseSync;
-  private readonly lease = randomUUID();
+  private readonly lease: string;
   private closed = false;
   private frozen = true;
   private changing = false;
@@ -116,9 +153,11 @@ export class Custody {
   uncleared = false;
   private waits?: number;
   private readonly host: Host;
-  constructor(local: Local, host: Host, asked: boolean) {
+  /** `displaced`: this runtime had the session until another one took it. */
+  constructor(local: Local, host: Host, asked: boolean, displaced = false) {
     this.local = local;
     this.host = host;
+    this.lease = JSON.stringify({ id: randomUUID(), ...thisProcess() });
     if (!validSession(local.id)) throw new Error("Invalid Pi session identity");
     privateDirectory(root, true);
     const path = join(root, "custody.sqlite");
@@ -128,15 +167,33 @@ export class Custody {
     try {
       chmodSync(path, 0o600);
       this.useWal(path);
-      const result = this.sql(asked, () => {
+      this.sql(asked, () => {
         this.db.exec(`PRAGMA synchronous=FULL;
           CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, file TEXT, lease TEXT, work TEXT, installing TEXT);
           CREATE TABLE IF NOT EXISTS offers (source TEXT PRIMARY KEY, offer TEXT NOT NULL);`);
-        return this.db.prepare(`INSERT INTO owners(id, file, lease) VALUES (?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET lease=excluded.lease WHERE file IS excluded.file`).run(local.id, local.file ?? null, this.lease);
       });
-      if (!result.changes) throw new Error("Session identity belongs to another Pi file");
+      // Asking the system about a process takes a moment, and every session
+      // writes to this file: look first, then lock and take what was looked at.
+      for (;;) {
+        const seen = this.sql(asked, () => this.owner());
+        if (seen && seen.file !== (local.file ?? null)) throw new Error("Session identity belongs to another Pi file");
+        refuseHeld(seen, displaced);
+        if (this.sql(asked, () => this.take(seen))) break;
+      }
     } catch (error) { this.close(); throw error; }
+  }
+  private owner() {
+    return this.db.prepare("SELECT file, lease, work FROM owners WHERE id=?").get(this.local.id) as Owner | undefined;
+  }
+  /** False when the record is no longer the one that was judged. */
+  private take(seen: Owner | undefined) {
+    return this.immediate(() => {
+      const now = this.owner();
+      if (now?.file !== seen?.file || now?.lease !== seen?.lease || now?.work !== seen?.work) return false;
+      this.db.prepare("INSERT INTO owners(id, file, lease) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET lease=excluded.lease")
+        .run(this.local.id, this.local.file ?? null, this.lease);
+      return true;
+    });
   }
 
   /** Readers and a writer do not block each other in WAL. The mode belongs to
@@ -186,9 +243,14 @@ export class Custody {
   }
   active(asked = false) { return !this.frozen && this.sql(asked, () => this.current()); }
   private atomic<T>(fn: () => T) {
+    return this.immediate(() => {
+      if (!this.current()) throw new Error("Stale monitor runtime");
+      return fn();
+    });
+  }
+  private immediate<T>(fn: () => T) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (!this.current()) throw new Error("Stale monitor runtime");
       const result = fn();
       this.db.exec("COMMIT");
       return result;
@@ -293,7 +355,7 @@ export class Custody {
       if (!this.sql(true, () => this.current())) return;
     } catch (error) {
       if (!(error instanceof CustodyUnavailable)) throw error;
-      refuseUnavailable(raw, this.local.id, error); return;
+      refuseTransfer(raw, this.local.id, error); return;
     }
     if (this.changing || !validSession(q.from) || (q.to !== undefined && !validSession(q.to)) || q.to === q.from ||
       (q.mode !== "handover" && q.mode !== "rotate") || (q.transferId !== undefined && (typeof q.transferId !== "string" || !UUID.test(q.transferId)))) {
@@ -324,6 +386,11 @@ export class Custody {
         this.put(this.local.id, { ...offer, targetFile: event.targetSessionFile });
       }
     }));
+  }
+  /** This process may live on with another session, so it says that it is done
+   * with this one. After a reload it is not. */
+  release() {
+    if (!this.closed) this.sql(false, () => this.db.prepare("UPDATE owners SET lease=NULL WHERE id=? AND lease=?").run(this.local.id, this.lease));
   }
   close() {
     if (this.closed) return;
