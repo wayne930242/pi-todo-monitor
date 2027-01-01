@@ -1,6 +1,6 @@
 {
   "name": "pi-todo-monitor",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Schedule Pi agent wakes and monitor background commands and Herdr workers.",
   "author": "wayne930242",
   "repository": {
