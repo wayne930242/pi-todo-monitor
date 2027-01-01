@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - Opening a session that is already open in another pi no longer takes its monitors and loops away, and quitting that second pi no longer stops the commands.
   The second pi says once which process has them, and takes over by itself after that process has ended.
